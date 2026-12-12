@@ -9,6 +9,7 @@ import { searchFiles } from "../search.js";
 import { bodyOf, confirmed, json, optStr, str, underMnt } from "../http.js";
 import { levelToPerms, type AclEntry, type AclResult } from "../acl.js";
 import { restoreTarget } from "../restore-target.js";
+import { binForFolder, binHolding, deleteTarget, olderBinFolders } from "../recycle-bin.js";
 import { inScope, requireInScope, scopeOf, searchRoots, visibleEntries } from "../scopes.js";
 import type { Account } from "../accounts.js";
 
@@ -297,25 +298,32 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
    *
    * Per dataset rather than one global bin, because a move between datasets is
    * a copy of every byte: binning a 40 GB video has to be instant, and it has
-   * to stay on the pool whose space it is already using.
+   * to stay on the dataset whose space it is already using. (It was per pool
+   * for a while, which is the same mistake one level up: see recycle-bin.ts.)
    */
   if (path === "/api/files/recycle") {
     const conn = store.get(url.searchParams.get("c"));
     if (!conn) throw new Error("No TrueNAS server is configured.");
 
     if (method === "GET") {
-      const bin = binFor(underMnt(url.searchParams.get("path") || "/mnt"));
+      const mounts = await datasetMounts(nas);
+      const bin = binForFolder(underMnt(url.searchParams.get("path") || "/mnt"), mounts);
       if (!bin) {
         json(res, 200, { bin: null, entries: [] });
         return true;
       }
-      const entries = await nas
-        .call<Array<Record<string, unknown>>>("filesystem.listdir", [bin])
-        .catch(() => [] as Array<Record<string, unknown>>);
-      const contents = await binContents(nas, bin, bin, entries);
+      const contents: Array<Record<string, unknown>> = [];
+      // The dataset's own bin, then what an earlier version left for it in
+      // the bins above. Each is read relative to the bin it is actually in.
+      for (const folder of [bin, ...olderBinFolders(bin, mounts)]) {
+        const entries = await nas
+          .call<Array<Record<string, unknown>>>("filesystem.listdir", [folder])
+          .catch(() => [] as Array<Record<string, unknown>>);
+        contents.push(...(await binContents(nas, binHolding(folder)!, folder, entries)));
+      }
       json(res, 200, {
         bin,
-        // A bin is per pool, so it holds what everybody deleted. A scoped
+        // A bin is per dataset, so it holds what everybody deleted. A scoped
         // account sees what came out of its own folders.
         entries: contents.filter((e) => inScope(scope, String(e.original))),
       });
@@ -328,21 +336,13 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
       const items = Array.isArray(b.paths) ? (b.paths as unknown[]).map(String) : [];
       if (!items.length) throw new Error("Nothing to delete.");
 
+      const mounts = await datasetMounts(nas);
       const binned: string[] = [];
       const failed: Array<{ path: string; error: string }> = [];
       for (const raw of items) {
         const from = exec.safePath(underMnt(raw));
-        const bin = binFor(from);
-        if (!bin) {
-          failed.push({ path: from, error: "A pool root cannot be deleted." });
-          continue;
-        }
-        if (from.includes("/.recycle/") || from.endsWith("/.recycle")) {
-          failed.push({ path: from, error: "That is already in the bin." });
-          continue;
-        }
-        const to = `${bin}${from.slice(bin.length - "/.recycle".length)}`;
         try {
+          const { to } = deleteTarget(from, mounts);
           exec.orThrow(await exec.run(conn, exec.recycleCommand(from, to)), `Could not delete ${from}`);
           binned.push(from);
         } catch (e) {
@@ -365,7 +365,7 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
     if (method === "PUT") {
       const b = await bodyOf(req);
       const from = exec.safePath(underMnt(str(b, "path")));
-      const bin = binFor(from);
+      const bin = binHolding(from);
       if (!bin) throw new Error("That is not in a recycle bin.");
       const target = restoreTarget({
         from,
@@ -397,10 +397,21 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
     // Empty: the one genuinely destructive operation, named to confirm.
     if (method === "DELETE") {
       const b = await bodyOf(req);
-      const bin = binFor(underMnt(str(b, "path")));
+      const mounts = await datasetMounts(nas);
+      const bin = binForFolder(underMnt(str(b, "path")), mounts);
       if (!bin) throw new Error("There is no bin for that path.");
       confirmed(b, bin);
       exec.orThrow(await exec.run(conn, exec.emptyBinCommand(bin)), "Could not empty the bin");
+      // What the listing showed from the bins above goes too: the person was
+      // told a number of items, and that number included these. Only the
+      // folders that exist — each one is a shell session.
+      for (const folder of olderBinFolders(bin, mounts)) {
+        const there = await nas
+          .call("filesystem.stat", [folder])
+          .then(() => true)
+          .catch(() => false);
+        if (there) exec.orThrow(await exec.run(conn, exec.emptyBinCommand(folder)), "Could not empty the bin");
+      }
       json(res, 200, { ok: true });
       return true;
     }
@@ -587,23 +598,29 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
   return false;
 }
 
-/**
- * The recycle bin belonging to a path, or null if it has none.
- *
- * One per pool, at its root. /mnt itself and a bare pool root have no bin —
- * there is nowhere above them to put one, and "delete the pool" is not a file
- * operation.
- */
 /** Where a path really is, once any symlink in it has been followed. */
 async function realPath(nas: TrueNas, path: string): Promise<string> {
   const stat = await nas.call<Record<string, unknown>>("filesystem.stat", [path]);
   return typeof stat.realpath === "string" ? posix.normalize(stat.realpath) : path;
 }
 
-function binFor(path: string): string | null {
-  const parts = path.split("/").filter(Boolean); // ["mnt", "tank", ...]
-  if (parts[0] !== "mnt" || parts.length < 3) return null;
-  return `/mnt/${parts[1]}/.recycle`;
+/**
+ * Where every dataset is mounted, which is what decides whose bin a path
+ * belongs to. Asked per request rather than remembered: datasets are created
+ * and destroyed from this same console, and a stale list would send a delete
+ * across filesystems — the thing the list exists to prevent.
+ *
+ * An empty list if the NAS will not say. The bin then falls back to the pool
+ * root, which is slower for a child dataset but never wrong.
+ */
+async function datasetMounts(nas: TrueNas): Promise<string[]> {
+  const rows = await nas
+    .call<Array<Record<string, unknown>>>("pool.dataset.query", [
+      [["type", "=", "FILESYSTEM"]],
+      { extra: { flat: true, retrieve_children: true, properties: ["mountpoint"] } },
+    ])
+    .catch(() => [] as Array<Record<string, unknown>>);
+  return rows.map((d) => d.mountpoint).filter((m): m is string => typeof m === "string");
 }
 
 /**

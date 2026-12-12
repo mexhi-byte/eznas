@@ -760,7 +760,7 @@ export function FilesPage() {
           }}
           extra={
             <p className="modal-text" style={{ marginTop: 10 }}>
-              It moves to the recycle bin on this pool, where it keeps taking up the same space until the bin is
+              It moves to the recycle bin on this dataset, where it keeps taking up the same space until the bin is
               emptied. You can put it back from there.
             </p>
           }

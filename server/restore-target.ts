@@ -15,7 +15,7 @@
 export interface RestoreRequest {
   /** The item's full path inside the bin. */
   from: string;
-  /** The bin it is in: /mnt/<pool>/.recycle */
+  /** The bin it is in: <dataset mountpoint>/.recycle */
   bin: string;
   /** Somewhere other than where it came from. */
   toDir?: string | null;
@@ -64,7 +64,7 @@ export function restoreTarget(req: RestoreRequest): RestoreTarget {
   const { from, bin } = req;
   if (!from.startsWith(`${bin}/`)) throw new Error("That is not in a recycle bin.");
 
-  // The pool root the bin belongs to, and where the item sat under it.
+  // The dataset root the bin belongs to, and where the item sat under it.
   const root = bin.slice(0, -"/.recycle".length);
   const original = `${root}${from.slice(bin.length)}`.replace(STAMP, "");
   const cut = original.lastIndexOf("/");

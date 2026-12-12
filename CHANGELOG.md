@@ -6,6 +6,22 @@ Versions follow [semantic versioning](https://semver.org/), loosely: the
 console is pre-1.0, so a minor bump may still change behaviour you relied on.
 Anything that does is called out under **Changed** or **Upgrading**.
 
+## Unreleased
+
+### Changed
+
+- **The recycle bin is per dataset, not per pool.** Deleting from a child
+  dataset used to move the item into `.recycle` at the pool's root — a
+  different filesystem, so every byte was copied and then removed, under a
+  30-second limit that a large folder did not meet. The bin is now `.recycle`
+  at the root of the dataset the item is on, and a delete is a rename: instant,
+  and the space stays counted where it was. **You will see a `.recycle` folder
+  appear in each dataset you delete from**, shares of that dataset included.
+  What is already in a pool's bin stays there and still shows up, restores and
+  empties from the bin of the dataset it was deleted out of.
+- Deleting a folder that is a dataset, or that has a dataset mounted inside
+  it, is refused with a pointer to the Storage page. It used to be attempted.
+
 ## 1.1.0 — 2026-12-12
 
 A security audit of the whole console, and the first thing the roadmap listed
