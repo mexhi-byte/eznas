@@ -138,7 +138,9 @@ export async function handleSystemRoutes(ctx: NasRouteContext): Promise<boolean>
       if (b.smtp === true) patch.user = optStr(b, "user") ?? "";
       // An empty password means "keep the stored one".
       if (optStr(b, "pass")) patch.pass = optStr(b, "pass");
-      json(res, 200, { ok: true, result: await nas.call("mail.update", [patch]) });
+      // Not echoed: what mail.update returns includes the password just saved.
+      await nas.call("mail.update", [patch]);
+      json(res, 200, { ok: true });
       return true;
     }
   }
@@ -208,7 +210,9 @@ export async function handleSystemRoutes(ctx: NasRouteContext): Promise<boolean>
     const b = await bodyOf(req);
     // Naming the version is the confirmation. Applying an update reboots the
     // NAS and every service on it; a bare button press is too little ceremony.
-    confirmed(b, String(b.version ?? ""));
+    // Both halves came from the request, so an empty body confirmed itself:
+    // "" matched "". The version has to be said, and it has to be typed back.
+    confirmed(b, str(b, "version"));
     json(res, 200, { jobId: await nas.startJob("update.update", [{ reboot: b.reboot === true }]) });
     return true;
   }

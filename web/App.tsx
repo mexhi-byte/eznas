@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type ReactElement } from "react";
-import { del, get, getConnection, post, put, setConnection, useResource } from "./api";
+import { ApiError, del, get, getConnection, post, put, setConnection, useResource } from "./api";
 import { Modal, Tabs } from "./ui";
 import { Icons, TAGLINE } from "./components";
 import { DatasetsPage, StoragePage } from "./storage";
@@ -259,7 +259,9 @@ function Login({ build, onIn }: { build: Build | null; onIn: (me: Me) => void })
       const message = err instanceof Error ? err.message : String(err);
       // The password was right and only the second factor is missing, so ask
       // for the code rather than making them retype everything.
-      if (/authenticator|code/i.test(message)) setNeedCode(true);
+      if ((err instanceof ApiError && err.body.mfaRequired === true) || /authenticator|code/i.test(message)) {
+        setNeedCode(true);
+      }
       setError(message);
     } finally {
       setBusy(false);

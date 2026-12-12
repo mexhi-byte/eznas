@@ -15,12 +15,18 @@ export async function handleSnapshotRoutes(ctx: NasRouteContext): Promise<boolea
       // A dataset filter has to match the dataset itself and its children,
       // which is what an operator means by "snapshots of tank14/media".
       if (dataset) filters.push(["dataset", "^", dataset]);
-      const snaps = await nas.call<Array<Record<string, unknown>>>("zfs.snapshot.query", [
+      const found = await nas.call<Array<Record<string, unknown>>>("zfs.snapshot.query", [
         // holds only appear when asked for; without extra the field is absent
         // and every snapshot looks deletable, including ones ZFS will refuse.
         filters,
         { extra: { holds: true }, limit: 500, order_by: ["-name"] },
       ]);
+      // The prefix filter above is only the NAS narrowing the list. A prefix
+      // also matches a neighbour — "tank/media" is the start of "tank/media2" —
+      // so what counts as "this dataset and its children" is decided here.
+      const snaps = dataset
+        ? found.filter((s) => s.dataset === dataset || String(s.dataset).startsWith(`${dataset}/`))
+        : found;
       json(
         res,
         200,

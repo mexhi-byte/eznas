@@ -1,5 +1,6 @@
 import { WebSocket } from "ws";
 import * as store from "./store.js";
+import { verifyPinOnUpgrade } from "./pinned.js";
 
 /**
  * Running a command on the NAS.
@@ -31,19 +32,48 @@ export function shellQuote(s: string): string {
 /**
  * Reject anything that could break out of the quoting or confuse the protocol.
  *
- * A newline in a path would end the command line early and start a second one;
- * a carriage return would do the same. Neither is legal in a path that this
- * console will ever have listed, so refusing them costs nothing.
+ * Quoting protects an argument from the shell's parser. It does nothing about
+ * the terminal the command is typed into: these commands go down a
+ * pseudo-terminal to an interactive shell, and its line editor acts on control
+ * characters before the parser ever sees a quote. Ctrl-U inside a quoted
+ * argument erases everything typed so far, and whatever follows it becomes a
+ * command line of its own — so a search for `a^Urm -rf … #` ran the `rm`. A
+ * newline or carriage return ends the line early in the same way.
+ *
+ * So every control character is refused, C0 and C1 alike, along with DEL. None
+ * is legal in a name this console will ever have listed, so refusing them
+ * costs nothing.
  */
-export function safePath(path: string): string {
-  if (/[\r\n\0]/.test(path)) throw new Error("That path contains a character that cannot be used.");
-  return path;
+// eslint-disable-next-line no-control-regex
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+
+export function safeArg(value: string, what = "That"): string {
+  if (CONTROL.test(value)) throw new Error(`${what} contains a character that cannot be used.`);
+  return value;
+}
+
+export const safePath = (path: string): string => safeArg(path, "That path");
+
+/**
+ * The last line of defence, on the finished command line.
+ *
+ * Every caller is expected to have checked its own arguments. This is here
+ * for the caller that one day forgets: a command line carrying a control
+ * character is never typed into a shell, whoever built it.
+ */
+function typed(command: string): string {
+  if (CONTROL.test(command)) throw new Error("That command contains a character that cannot be sent to the NAS.");
+  return command;
 }
 
 export interface CommandResult {
   code: number;
   output: string;
 }
+
+const PIN_MISMATCH =
+  "The NAS certificate does not match the saved pin, so nothing was sent to it. " +
+  "If the certificate was renewed, update the pin under Settings → Servers; if it was not, do not trust this connection.";
 
 const CONNECT_WAIT = 700;
 const STEP_WAIT = 350;
@@ -64,6 +94,7 @@ export async function run(conn: store.Connection, command: string): Promise<Comm
     );
   }
 
+  typed(command);
   const token = await store.clientFor(conn).call<string>("auth.generate_token", [300, {}, false]);
   const target = conn.url.replace(/\/api\/current$/, "/websocket/shell");
 
@@ -83,6 +114,11 @@ export async function run(conn: store.Connection, command: string): Promise<Comm
     };
 
     const timer = setTimeout(() => finish(() => reject(new Error("The NAS did not answer in time."))), TIMEOUT);
+
+    // Checked at the upgrade, before the token goes out on "open" and long
+    // before the account's password is typed. This socket carries both, and
+    // was the one connection to the NAS that never looked at the pin.
+    verifyPinOnUpgrade(ws, conn.fingerprint, () => finish(() => reject(new Error(PIN_MISMATCH))));
 
     ws.on("open", () => {
       ws.send(JSON.stringify({ token, options: { command: "", tty_size: { rows: 24, cols: 400 } } }));
@@ -133,6 +169,7 @@ export async function run(conn: store.Connection, command: string): Promise<Comm
  * base64Command in search.ts.
  */
 export async function runCapture(conn: store.Connection, command: string, timeoutMs = TIMEOUT): Promise<CommandResult> {
+  typed(command);
   const token = await store.clientFor(conn).call<string>("auth.generate_token", [300, {}, false]);
   const target = conn.url.replace(/\/api\/current$/, "/websocket/shell");
 
@@ -152,6 +189,8 @@ export async function runCapture(conn: store.Connection, command: string, timeou
     };
 
     const timer = setTimeout(() => finish(() => reject(new Error("The NAS did not answer in time."))), timeoutMs);
+
+    verifyPinOnUpgrade(ws, conn.fingerprint, () => finish(() => reject(new Error(PIN_MISMATCH))));
 
     ws.on("open", () => {
       ws.send(JSON.stringify({ token, options: { command: "", tty_size: { rows: 24, cols: 400 } } }));

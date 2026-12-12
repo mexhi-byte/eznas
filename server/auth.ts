@@ -22,6 +22,8 @@ export const COOKIE = "eznas_session";
 export interface Session {
   accountId: string;
   expires: number;
+  /** The account's session epoch when this was issued. See accounts.ts. */
+  epoch: number;
 }
 
 /*
@@ -35,8 +37,8 @@ function sign(value: string): string {
   return createHmac("sha256", sessionSecret()).update(value).digest("base64url");
 }
 
-export function issue(accountId: string): string {
-  const payload: Session = { accountId, expires: Date.now() + MAX_AGE_SECONDS * 1000 };
+export function issue(accountId: string, epoch = 0): string {
+  const payload: Session = { accountId, expires: Date.now() + MAX_AGE_SECONDS * 1000, epoch };
   // base64url so the payload can never contain the separator, whatever an
   // account id turns out to look like.
   const body = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
@@ -58,7 +60,10 @@ export function read(token: string | undefined): Session | null {
   try {
     const payload = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as Session;
     if (!payload?.accountId || !Number.isFinite(payload.expires)) return null;
-    return payload.expires > Date.now() ? payload : null;
+    if (payload.expires <= Date.now()) return null;
+    // Cookies issued before epochs existed carry none, and count as zero —
+    // so an upgrade signs nobody out.
+    return { ...payload, epoch: Number.isInteger(payload.epoch) ? payload.epoch : 0 };
   } catch {
     return null;
   }
@@ -66,12 +71,18 @@ export function read(token: string | undefined): Session | null {
 
 export const valid = (token: string | undefined): boolean => read(token) !== null;
 
-export function cookieHeader(token: string): string {
-  return `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${MAX_AGE_SECONDS}`;
+/**
+ * `secure` is set when the browser reached the console over HTTPS — which the
+ * console can only know from a proxy it has been told to trust. Without it a
+ * cookie issued over HTTPS is also sent on any plain-HTTP request to the same
+ * name, where anything on the path can read it.
+ */
+export function cookieHeader(token: string, secure = false): string {
+  return `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${MAX_AGE_SECONDS}${secure ? "; Secure" : ""}`;
 }
 
-export function clearedCookie(): string {
-  return `${COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
+export function clearedCookie(secure = false): string {
+  return `${COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure ? "; Secure" : ""}`;
 }
 
 export function readCookie(header: string | undefined, name: string): string | undefined {

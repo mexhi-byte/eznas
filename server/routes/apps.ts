@@ -1,6 +1,6 @@
 import * as store from "../store.js";
 import type { TrueNas } from "../truenas.js";
-import { bodyOf, confirmed, json, optStr, str } from "../http.js";
+import { bodyOf, confirmed, HttpError, json, optStr, str } from "../http.js";
 import { appTitle, isCustomApp } from "../apps.js";
 import { catalogIconIndex, hostOf, iconFor, portLinks } from "../app-links.js";
 import { appDetail } from "../catalog-detail.js";
@@ -50,6 +50,9 @@ export async function handleAppRoutes(ctx: NasRouteContext): Promise<boolean> {
   if (appConfig) {
     const name = appConfig[1];
     if (method === "GET") {
+      // An app's configuration is where its passwords live — the Passwords
+      // panel is built from this very response — so it is not a viewer's read.
+      if (ctx.me.role !== "admin") throw new HttpError("Only an administrator can see an app's configuration.", 403);
       const [row] = await nas.call<AppRow[]>("app.query", [[["name", "=", name]]]);
       if (!row) throw new Error(`There is no app called "${name}".`);
       const raw = await nas.call<Record<string, unknown>>("app.config", [name]);

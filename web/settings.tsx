@@ -276,7 +276,11 @@ function ConnectionForm({ conn, onClose, onSaved }: { conn: Conn | null; onClose
         version?: string;
         hostname?: string;
         certificate: SeenCertificate | null;
-      }>("/api/connections/test", { url, apiKey, fingerprint: pin ? (conn?.fingerprint ?? null) : null });
+      }>("/api/connections/test", {
+        url,
+        apiKey,
+        fingerprint: pin ? (cert?.fingerprint ?? conn?.fingerprint ?? null) : null,
+      });
       setTested(r);
       if (r.certificate) setCert(r.certificate);
       if (r.ok && r.hostname && !name) setName(r.hostname);

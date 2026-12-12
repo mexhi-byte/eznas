@@ -162,6 +162,32 @@ export class TrueNas {
 
     ws.on("message", (raw) => this.dispatch(raw.toString()));
 
+    /*
+     * A heartbeat, because a dead connection does not always say so.
+     *
+     * A NAS that loses power, or a cable pulled, sends no close frame. The
+     * socket stayed "open", `connected` stayed true, and every call waited its
+     * full thirty seconds before failing — for as long as the operating system
+     * took to notice, which can be a quarter of an hour. A ping that goes
+     * unanswered ends the socket, and the close handler reconnects.
+     */
+    let answered = true;
+    ws.on("pong", () => {
+      answered = true;
+    });
+    const heartbeat = setInterval(() => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      if (!answered) {
+        this.lastError = "the NAS stopped answering";
+        ws.terminate();
+        return;
+      }
+      answered = false;
+      ws.ping();
+    }, 20_000);
+    heartbeat.unref();
+    ws.on("close", () => clearInterval(heartbeat));
+
     ws.on("close", () => {
       this.connected = false;
       // Every in-flight call is now unanswerable. Failing them immediately is

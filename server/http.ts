@@ -218,3 +218,39 @@ export function acceptableWriteType(contentType: string | undefined): boolean {
   const type = (contentType ?? "").split(";")[0].trim().toLowerCase();
   return type === "" || type === "application/json" || type === "application/octet-stream";
 }
+
+/**
+ * The few writes an account may make about itself, whatever its role.
+ *
+ * "A viewer may look and nothing else" was true to the letter, and meant a
+ * viewer could never change their own password or turn on a second factor —
+ * the two things every account should be able to do. These are the whole
+ * list. What each may carry is narrowed again in the route: a viewer's own
+ * account edit is a password change and nothing more.
+ */
+export function selfServiceWrite(path: string, method: string, accountId: string): boolean {
+  if (method === "PUT" && path === `/api/accounts/${accountId}`) return true;
+  return method === "POST" && /^\/api\/mfa\/(begin|enable|disable)$/.test(path);
+}
+
+/** Whether the browser reached the console over HTTPS, as far as a trusted proxy says. */
+export function reachedOverHttps(headers: Record<string, string | string[] | undefined>, trusted: boolean): boolean {
+  if (!trusted) return false;
+  const proto = headers["x-forwarded-proto"];
+  return (Array.isArray(proto) ? proto[0] : (proto ?? "")).split(",")[0].trim().toLowerCase() === "https";
+}
+
+/**
+ * A Content-Disposition header for any file name.
+ *
+ * A header value may only hold Latin-1, and Node throws on anything else — so
+ * a file called "фото.jpg" or "報告.pdf" could be neither previewed nor
+ * downloaded: the response failed before a byte of it was sent. The plain
+ * `filename` gets an ASCII stand-in and `filename*` carries the real name,
+ * percent-encoded, which every current browser prefers (RFC 6266).
+ */
+export function contentDisposition(kind: "inline" | "attachment", name: string): string {
+  const ascii = name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
+  const encoded = encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `${kind}; filename="${ascii}"; filename*=UTF-8''${encoded}`;
+}

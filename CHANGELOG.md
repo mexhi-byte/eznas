@@ -6,6 +6,74 @@ Versions follow [semantic versioning](https://semver.org/), loosely: the
 console is pre-1.0, so a minor bump may still change behaviour you relied on.
 Anything that does is called out under **Changed** or **Upgrading**.
 
+## Unreleased
+
+A security audit of the whole console, and the first thing the roadmap listed
+after it: folders a viewer is confined to. **If you have viewer accounts, or
+the console shares a hostname with your apps, update.** See
+[docs/AUDIT-2026-12.md](docs/AUDIT-2026-12.md) for everything found,
+including what is not fixed yet.
+
+### Security
+
+- **A viewer could run commands on the NAS through the search box.** Search
+  types a `find` command into a shell on the NAS, with the query quoted — but
+  quoting protects against the shell's parser, not against the terminal the
+  line is typed into. A control character such as Ctrl-U erased the line and
+  what followed ran as a command. Every control character is now refused in
+  anything sent to the shell, and again on the finished command line.
+- **A viewer could download the console's backup**, which holds the stored
+  API keys, the key they are encrypted with, every password hash and the
+  secret that signs sessions. Export is now an administrator's.
+- **A viewer could read every app's passwords** (the app configuration
+  route) and **the result of any job**, which for a dataset key export is the
+  key. Both are now administrators only.
+- **The root shell could be opened by a page from another port on the same
+  host** — any app on the NAS. The `/shell` WebSocket now refuses an Origin
+  that is not the console's own.
+- **Move, rename and delete typed the NAS account's password into a
+  connection that never checked the certificate pin.** The shell proxy got
+  the pin in #52; the command runner now has it too.
+- **Changing a password did not sign anyone out.** It now ends every session
+  the account has. So does demoting an administrator.
+- Notification webhook addresses are no longer sent to viewers; applying a
+  TrueNAS update could be confirmed with an empty request; the session cookie
+  is `Secure` behind an HTTPS proxy; a tag starting with a dash is no longer
+  accepted by self-update.
+
+### Added
+
+- **Folders a viewer can open.** Settings → People → edit a viewer → one
+  folder to a line. With folders listed, Files shows that account those
+  folders and the path down to them, and nothing beside them: listing,
+  preview, download, search, permissions and the recycle bin are all checked
+  on the server, against the path a symlink really leads to. An account with
+  no folders listed behaves as before.
+- **A viewer can change their own password and set up 2FA.** "Every change is
+  refused" used to include those two.
+
+### Fixed
+
+- **Accounts with 2FA could not sign in**, and a wrong password said "Not
+  signed in." The client replaced every sign-in error with that sentence, so
+  the code field never appeared.
+- A file whose name is not Latin-1 — Cyrillic, Chinese, an em dash — could be
+  neither previewed nor downloaded.
+- Clicking through folders quickly could show one folder's contents under
+  another's name, with Upload aimed at the wrong one.
+- A drive whose self-test ended "Completed: read failure" was shown as
+  passing; one whose test was aborted by a reboot was shown as failing.
+- A NAS that lost power without closing the connection looked connected until
+  the operating system noticed. The connection now has a heartbeat.
+- State files are written atomically, and an unreadable accounts file is kept
+  rather than overwritten with a new admin.
+- Snapshots of `tank/media` no longer include `tank/media2`; an NFS network of
+  `0.0.0.0/0` is refused as the dialog always said it would be.
+- `install.sh --uninstall` stopped halfway; `--pool` accepted a path;
+  `--build` could delete an unrelated `src` folder; and the container would
+  take ownership of whatever was mounted at `/data`, a whole pool included.
+- `ws` updated for GHSA-37g9-w4hg-h9qr, with the build tools.
+
 ## 1.0.0 — 2026-09-16
 
 The console does what it set out to do. A person who owns a TrueNAS box and

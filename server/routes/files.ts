@@ -9,6 +9,8 @@ import { searchFiles } from "../search.js";
 import { bodyOf, confirmed, json, optStr, str, underMnt } from "../http.js";
 import { levelToPerms, type AclEntry, type AclResult } from "../acl.js";
 import { restoreTarget } from "../restore-target.js";
+import { inScope, requireInScope, scopeOf, searchRoots, visibleEntries } from "../scopes.js";
+import type { Account } from "../accounts.js";
 
 /**
  * Everything under /api/files.
@@ -26,17 +28,29 @@ export interface FileRouteContext {
   req: IncomingMessage;
   res: ServerResponse;
   nas: TrueNas;
+  /** Who is asking. Decides which folders the answer may include. */
+  me: Pick<Account, "role" | "folders">;
 }
 
 /** True if this request was one of ours. */
 export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> {
   const { path, method, url, req, res, nas } = ctx;
+  // The folders this account is confined to; empty for an administrator and
+  // for a viewer nobody has restricted. Every read below that names a path
+  // checks it against this, and writes never get here from a scoped account.
+  const scope = scopeOf(ctx.me);
 
   if (path === "/api/files") {
     // Confined to /mnt: everything a storage console has business showing is
     // under it, and letting the path float free would turn a read-only browser
     // into a way to page through /etc.
     const target = underMnt(url.searchParams.get("path") || "/mnt");
+    if (scope.length) {
+      // Refused before the NAS is asked anything, and — inside a scope — on
+      // the folder a symlink really leads to rather than on its name.
+      visibleEntries(scope, target, []);
+      if (inScope(scope, target)) requireInScope(scope, await realPath(nas, target));
+    }
     const [entries, space] = await Promise.all([
       nas.call<Array<Record<string, unknown>>>("filesystem.listdir", [target]),
       // Which dataset this folder actually sits on, and how full it is. "/mnt"
@@ -58,7 +72,7 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
       // browser should not offer drag-and-drop at all rather than let every
       // drop fail.
       canMove: !!store.sudoPasswordFor(store.get(url.searchParams.get("c"))!),
-      entries: entries
+      entries: visibleEntries(scope, target, entries)
         .map((e) => ({
           name: e.name,
           path: e.path,
@@ -95,6 +109,7 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
     const raw = url.searchParams.get("path");
     if (!raw) throw new Error("Which file?");
     const target = underMnt(raw);
+    requireInScope(scope, target);
 
     const conn = store.get(url.searchParams.get("c"));
     if (!conn) throw new Error("No TrueNAS server is configured.");
@@ -107,6 +122,7 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
     if (real !== "/mnt" && !real.startsWith("/mnt/")) {
       throw new Error("That file resolves to somewhere outside /mnt.");
     }
+    requireInScope(scope, real);
     const size = Number(stat.size ?? 0);
     const kind = files.kindOf(target);
     const wantsDownload = path === "/api/files/download";
@@ -151,6 +167,7 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
   if (path === "/api/files/permissions") {
     if (method === "GET") {
       const target = underMnt(url.searchParams.get("path") || "/mnt");
+      requireInScope(scope, target);
       const [acl, stat, users, groups] = await Promise.all([
         nas.call<AclResult>("filesystem.getacl", [target]),
         nas.call<Record<string, unknown>>("filesystem.stat", [target]),
@@ -295,9 +312,12 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
       const entries = await nas
         .call<Array<Record<string, unknown>>>("filesystem.listdir", [bin])
         .catch(() => [] as Array<Record<string, unknown>>);
+      const contents = await binContents(nas, bin, bin, entries);
       json(res, 200, {
         bin,
-        entries: await binContents(nas, bin, bin, entries),
+        // A bin is per pool, so it holds what everybody deleted. A scoped
+        // account sees what came out of its own folders.
+        entries: contents.filter((e) => inScope(scope, String(e.original))),
       });
       return true;
     }
@@ -411,6 +431,11 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
       json(res, 400, { error: "Search for at least two characters." });
       return true;
     }
+    // Before the stream opens, so a refusal is a status and a sentence rather
+    // than an event on a stream that then quietly falls back to walking.
+    exec.safeArg(query, "That search");
+    exec.safePath(root);
+    const roots = searchRoots(scope, root);
     const conn = store.get(url.searchParams.get("c"));
     if (!conn) throw new Error("No TrueNAS server is configured.");
 
@@ -435,10 +460,16 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
     const limits = { maxResults: 500, maxMs: 60_000 };
     let count = 0;
     try {
-      for await (const hit of searchFiles(nas, conn, root, query, limits)) {
-        if (stopped) break;
-        send("hit", hit);
-        count += 1;
+      // One search per folder the account may look in. For an unscoped
+      // account that is the root it asked for and nothing changes.
+      outer: for (const from of roots) {
+        for await (const hit of searchFiles(nas, conn, from, query, limits)) {
+          if (stopped || count >= limits.maxResults) break outer;
+          // The bin holds what everybody deleted, whatever the search root.
+          if (!inScope(scope, hit.path) || (scope.length && hit.path.includes("/.recycle/"))) continue;
+          send("hit", hit);
+          count += 1;
+        }
       }
       if (!stopped) send("done", { count, truncated: count >= limits.maxResults });
     } catch (e) {
@@ -563,6 +594,12 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
  * there is nowhere above them to put one, and "delete the pool" is not a file
  * operation.
  */
+/** Where a path really is, once any symlink in it has been followed. */
+async function realPath(nas: TrueNas, path: string): Promise<string> {
+  const stat = await nas.call<Record<string, unknown>>("filesystem.stat", [path]);
+  return typeof stat.realpath === "string" ? posix.normalize(stat.realpath) : path;
+}
+
 function binFor(path: string): string | null {
   const parts = path.split("/").filter(Boolean); // ["mnt", "tank", ...]
   if (parts[0] !== "mnt" || parts.length < 3) return null;

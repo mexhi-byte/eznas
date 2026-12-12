@@ -67,9 +67,24 @@ export function testsForDisk(results: Array<Record<string, unknown>>, name: stri
   return ((row?.tests as Array<Record<string, unknown>>) ?? []).slice(0, 12);
 }
 
+/**
+ * Whether one self-test found something wrong with the drive.
+ *
+ * "Completed" is not a pass: smartctl reports a failed test as
+ * "Completed: read failure", and matching on that word alone coloured a drive
+ * with a failing surface scan green. Nor is every non-pass a failure — a test
+ * the host aborted or a reboot interrupted says nothing about the drive, and
+ * counting those turned healthy drives red after every restart.
+ */
+export function testFailed(status: string): boolean {
+  if (/without error|^success$/i.test(status.trim())) return false;
+  if (/abort|interrupt|in progress|running|self-test routine in progress|never started/i.test(status)) return false;
+  return /fail|error|damage/i.test(status) || /^completed:/i.test(status.trim());
+}
+
 /** Self-tests that did not finish cleanly. */
 export function failedTestCount(tests: Array<Record<string, unknown>>): number {
-  return tests.filter((t) => !/without error|completed/i.test(String(t.status_verbose ?? t.status ?? ""))).length;
+  return tests.filter((t) => testFailed(String(t.status_verbose ?? t.status ?? ""))).length;
 }
 
 const bytesish = (n: number | undefined): string => {

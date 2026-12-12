@@ -9,6 +9,7 @@ import { handleUpgrade } from "./shell.js";
 import { clearedCookie, cookieHeader, COOKIE, issue, read as readSessionCookie, readCookie } from "./auth.js";
 import * as accounts from "./accounts.js";
 import { verify as verifyTotp } from "./totp.js";
+import { scopeOf } from "./scopes.js";
 import { CHANNEL, VERSION } from "./version.js";
 
 export { VERSION };
@@ -17,8 +18,10 @@ import {
   bodyOf,
   clientAddress,
   json,
+  reachedOverHttps,
   sameOrigin,
   SECURITY_HEADERS,
+  selfServiceWrite,
   statusForError,
   trustProxy,
 } from "./http.js";
@@ -63,9 +66,18 @@ function noteFailure(ip: string): void {
   rec.count += 1;
   attempts.set(ip, rec);
 }
+// A record was only ever removed when the same address came back. Addresses
+// that fail once and never return — every scanner on the internet — stayed
+// for the life of the process.
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, rec] of attempts) if (now > rec.until) attempts.delete(ip);
+}, 60_000).unref();
 
 /** The session a request carries, if any. */
 const readSession = (req: IncomingMessage) => readSessionCookie(readCookie(req.headers.cookie, COOKIE));
+/** The account a request is signed in as — undefined once its sessions have been ended. */
+const accountFor = (req: IncomingMessage) => accounts.forSession(readSession(req));
 
 const TRUST_PROXY = trustProxy(process.env.TRUST_PROXY);
 const clientIp = (req: IncomingMessage): string => clientAddress(req.headers, req.socket.remoteAddress, TRUST_PROXY);
@@ -106,8 +118,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 
   /* --- unauthenticated --- */
   if (path === "/api/session") {
-    const current = readSession(req);
-    const who = current ? accounts.byId(current.accountId) : undefined;
+    const who = accountFor(req);
     json(res, 200, {
       authenticated: !!who,
       username: who?.username ?? null,
@@ -116,6 +127,9 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       // letting them find out by having everything they try refused.
       mustChangePassword: who?.mustChangePassword === true,
       accountId: who?.id ?? null,
+      // The folders this account is confined to, so the file browser can open
+      // in one of them rather than on a page of refusals.
+      folders: who ? scopeOf(who) : [],
       // The sign-in page needs the theme before there is a session, or it
       // flashes the default theme and then repaints.
       theme: settings.get().theme,
@@ -164,18 +178,22 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       res,
       200,
       { ok: true, username: account.username, role: account.role },
-      { "set-cookie": cookieHeader(issue(account.id)) },
+      {
+        "set-cookie": cookieHeader(
+          issue(account.id, accounts.epochOf(account)),
+          reachedOverHttps(req.headers, TRUST_PROXY),
+        ),
+      },
     );
     return true;
   }
 
   if (path === "/api/logout" && method === "POST") {
-    json(res, 200, { ok: true }, { "set-cookie": clearedCookie() });
+    json(res, 200, { ok: true }, { "set-cookie": clearedCookie(reachedOverHttps(req.headers, TRUST_PROXY)) });
     return true;
   }
 
-  const session = readSession(req);
-  const me = session ? accounts.byId(session.accountId) : undefined;
+  const me = accountFor(req);
   if (!me) {
     json(res, 401, { error: "Not signed in." });
     return true;
@@ -190,7 +208,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
    * because an allow-list of safe writes is a list somebody has to remember to
    * extend every time a route is added, and forgetting is silent.
    */
-  if (me.role !== "admin" && method !== "GET") {
+  if (me.role !== "admin" && method !== "GET" && !selfServiceWrite(path, method, me.id)) {
     json(res, 403, { error: "This account can view the console but not change anything." });
     return true;
   }
@@ -220,7 +238,8 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
    * These need no NAS, and the first-run setup depends on that — a console
    * with no server yet still has to let you add one.
    */
-  if (await handleConsoleRoutes({ path, method, url, req, res, me })) return true;
+  const secure = reachedOverHttps(req.headers, TRUST_PROXY);
+  if (await handleConsoleRoutes({ path, method, url, req, res, me, secure })) return true;
 
   /* --- everything below acts on one NAS --- */
   const nas = nasFor(url);
@@ -246,7 +265,14 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
   /* --- jobs --- */
   const jobMatch = /^\/api\/jobs\/(\d+)$/.exec(path);
   if (jobMatch) {
-    json(res, 200, await nas.jobStatus(Number(jobMatch[1])));
+    const status = await nas.jobStatus(Number(jobMatch[1]));
+    /*
+     * What a job returned is for administrators. Progress and outcome are
+     * harmless; the result is whatever the method produced, and for some that
+     * is a secret — exporting a dataset's encryption key is a job whose result
+     * is the key. Job ids are sequential, so a viewer could simply count.
+     */
+    json(res, 200, me.role === "admin" ? status : { ...status, result: null });
     return true;
   }
 
@@ -255,7 +281,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
    * where prefixes overlap: /api/files and /api/shares are whole subtrees and
    * claim theirs first.
    */
-  const ctx = { path, method, url, req, res, nas, me };
+  const ctx = { path, method, url, req, res, nas, me, secure };
   if (path.startsWith("/api/shares") && (await handleShareRoutes(ctx))) return true;
   if (path.startsWith("/api/files") && (await handleFileRoutes(ctx))) return true;
   for (const handle of [

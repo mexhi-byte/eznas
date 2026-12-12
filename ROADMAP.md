@@ -38,6 +38,11 @@ a dialog, and a patch release when reported.
 | 5     | 0.7, 1.0   | Backups & checks, Home safety card, encrypted folders, Time Machine, console backup — _needs hardware_ |
 | 6     | 0.7, 1.0   | Layout recommendation, fresh-NAS setup, demo, this document — _needs hardware_                         |
 
+## Since 1.0
+
+- **Per-account folder scopes**, so a viewer opens only their folders, and a
+  security audit of the whole console — [docs/AUDIT-2026-12.md](docs/AUDIT-2026-12.md).
+
 ## After 1.0
 
 In rough order of leverage.
@@ -48,7 +53,6 @@ In rough order of leverage.
   browser and drive map.
 - **Installable on a phone**, with push notifications that need no third party.
 - **Audit log.** Who did what to which NAS.
-- **Per-account folder scopes**, so a viewer sees only their folders.
 - **Command palette.**
 - **The console's own HTTPS.**
 - **Virtual machines**, read-only first.
