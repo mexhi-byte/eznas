@@ -142,6 +142,15 @@ fi
 
 # ---------------------------------------------------------------- where
 
+# A pool is a name, not a path. "--pool ../../usr" used to become
+# /mnt/../../usr/eznas, which passes a test for "/mnt/*" and is not under /mnt.
+case "$POOL" in
+  */*|*..*) die "--pool takes a pool's name, such as tank — not a path. Use --dir for a path." ;;
+esac
+if [ -n "$POOL" ] && [ ! -d "/mnt/${POOL}" ]; then
+  die "There is no pool mounted at /mnt/${POOL}."
+fi
+
 if [ -z "$BASE" ]; then
   if [ -z "$POOL" ]; then
     # An existing install knows where it lives; only a new one has to be told.
@@ -172,8 +181,12 @@ ENV_FILE="${BASE}/eznas.env"
 
 if [ "$UNINSTALL" = "yes" ]; then
   say "Removing the container and the image"
+  # Read before the container goes: afterwards nothing says which image it was.
+  # (This used to name a variable that is only set further down, so the script
+  # stopped here under `set -u`, after removing the container and before saying so.)
+  OLD_IMAGE="$(docker inspect -f '{{ .Image }}' "$CONTAINER" 2>/dev/null || true)"
   docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
-  docker rmi "$IMAGE" >/dev/null 2>&1 || true
+  if [ -n "$OLD_IMAGE" ]; then docker rmi "$OLD_IMAGE" >/dev/null 2>&1 || true; fi
   say "Done."
   note "Your data is still at ${DATA}. Delete it by hand if you mean to."
   exit 0
@@ -189,6 +202,11 @@ if [ "$BUILD" = "yes" ]; then
     git -C "$SRC" remote set-url origin "$REPO_URL"
     git -C "$SRC" fetch --tags --prune origin --quiet
   else
+    # Only ever an empty folder or nothing. With --dir this path is the
+    # caller's choice, and "src" is a common name for things worth keeping.
+    if [ -e "$SRC" ] && [ -n "$(ls -A "$SRC" 2>/dev/null)" ]; then
+      die "$SRC exists and is not a copy of EzNAS. Move it aside, or choose another --dir."
+    fi
     rm -rf "$SRC"
     git clone --quiet "$REPO_URL" "$SRC"
   fi

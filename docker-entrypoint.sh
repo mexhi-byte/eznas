@@ -23,7 +23,16 @@ if [ "$(id -u)" = "0" ]; then
   # Only when it is wrong. A recursive chown over a large preview cache on
   # every start would make restarts slow for no reason.
   if [ "$(stat -c '%u:%g' "$DATA")" != "${PUID}:${PGID}" ]; then
-    chown -R "${PUID}:${PGID}" "$DATA"
+    # Only a folder that is this console's, or empty. The volume line is typed
+    # by hand, and "/mnt/tank:/data" instead of "/mnt/tank/eznas:/data" would
+    # otherwise hand every file on the pool to this user, recursively.
+    if [ -n "$(ls -A "$DATA" 2>/dev/null)" ] && [ ! -e "$DATA/accounts.json" ] && [ ! -e "$DATA/settings.json" ]; then
+      echo "[eznas] $DATA is not empty and does not look like this console's data folder, so its" >&2
+      echo "[eznas] ownership was left alone and the console did not start. Mount a folder of its own" >&2
+      echo "[eznas] at /data — for example /mnt/tank/eznas — or set PUID/PGID to the folder's owner." >&2
+      exit 1
+    fi
+    chown -R -h "${PUID}:${PGID}" "$DATA"
   fi
   exec su-exec "${PUID}:${PGID}" "$@"
 fi
