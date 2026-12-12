@@ -231,6 +231,29 @@ export interface Notice {
   server: string;
   seen: boolean;
   emailed: boolean;
+  /**
+   * Cleared from the list by the person, but the condition has not gone away.
+   *
+   * "Clear all" used to delete the records outright. The records are also how
+   * the watcher knows a standing condition has already been reported, so the
+   * next check found nothing, took every one for new and sent them all again
+   * — clearing the list was the surest way to be notified about everything in
+   * it. A hidden notice is not shown and still counts as reported.
+   */
+  hidden?: boolean;
+  /** Deliveries that have not succeeded yet. See monitors.ts. */
+  pending?: PendingDelivery;
+}
+
+export interface PendingDelivery {
+  /** The connection the notice was raised for; mail is sent through a NAS. */
+  conn: string;
+  /** Ids of the webhooks still owed this notice. */
+  hooks: string[];
+  email: boolean;
+  tries: number;
+  /** Not before this. */
+  nextAt: number;
 }
 
 /** The old disk-shaped record, still on disk in installs that predate notices. */
@@ -291,10 +314,27 @@ export function addEvent(e: Omit<Notice, "id" | "at" | "seen" | "emailed">): Not
   return full;
 }
 
-export const allEvents = (): Notice[] => events;
+/** What the person sees: everything they have not cleared. */
+export const allEvents = (): Notice[] => events.filter((e) => !e.hidden);
 
-/** Whether this exact condition is already sitting unresolved in the list. */
+/**
+ * Whether this exact condition has already been reported and not gone away —
+ * cleared from view or not.
+ */
 export const hasActive = (key: string): boolean => events.some((e) => e.key === key);
+
+/** Notices still owed a delivery. */
+export const pendingEvents = (): Notice[] => events.filter((e) => e.pending);
+
+/** Record what is still owed for a notice, or that nothing is. */
+export function setPending(id: string, pending: PendingDelivery | null): void {
+  events = events.map((e) => {
+    if (e.id !== id) return e;
+    const { pending: _was, ...rest } = e;
+    return pending ? { ...rest, pending } : rest;
+  });
+  saveEvents();
+}
 
 /** Forget a condition so that, if it happens again, it is reported again. */
 export function clearKey(key: string): void {
@@ -313,7 +353,16 @@ export function markEmailed(id: string): void {
   saveEvents();
 }
 
+/**
+ * Clear the list. Hidden, not forgotten: see `hidden` above.
+ *
+ * Anything still owed a delivery is no longer owed it — somebody who has just
+ * cleared a notice does not want it arriving on their phone an hour later.
+ */
 export function clearEvents(): void {
-  events = [];
+  events = events.map((e) => {
+    const { pending: _was, ...rest } = e;
+    return { ...rest, seen: true, hidden: true };
+  });
   saveEvents();
 }

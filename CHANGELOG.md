@@ -6,6 +6,23 @@ Versions follow [semantic versioning](https://semver.org/), loosely: the
 console is pre-1.0, so a minor bump may still change behaviour you relied on.
 Anything that does is called out under **Changed** or **Upgrading**.
 
+## Unreleased
+
+### Fixed
+
+- **A notification whose delivery failed was lost.** One timeout from Discord,
+  ntfy, Telegram or the mail server and that notice was never sent. It is now
+  tried again — after a minute, then less and less often — for a day.
+- **"The NAS is not answering" was e-mailed through the NAS that was not
+  answering.** It now goes through another connected server if there is one,
+  and otherwise is sent, marked as late, once a server is back.
+- **Clearing the notification list sent everything in it again** on the next
+  check. Cleared notices are now hidden rather than forgotten.
+- **A drive returning errors was only ever reported once.** The notice is now
+  dropped when its error counters go back to zero, so new errors are news.
+- **Stopping, restarting or updating an app from the console raised "app
+  stopped".** The console no longer reports what you just asked it to do.
+
 ## 1.1.0 — 2026-12-12
 
 A security audit of the whole console, and the first thing the roadmap listed

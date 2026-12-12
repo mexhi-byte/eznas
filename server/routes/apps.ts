@@ -7,6 +7,7 @@ import { appDetail } from "../catalog-detail.js";
 import type { AppRow } from "../nas-shapes.js";
 import type { NasRouteContext } from "./context.js";
 import { containersOf } from "../shell.js";
+import { expectAppChange } from "../monitors.js";
 
 /**
  * Apps and the catalog: list, install, configure, start, stop, upgrade,
@@ -22,6 +23,9 @@ export async function handleAppRoutes(ctx: NasRouteContext): Promise<boolean> {
   const appAction = /^\/api\/apps\/([^/]+)\/(start|stop|restart|upgrade)$/.exec(path);
   if (appAction && method === "POST") {
     const [, name, action] = appAction;
+    // The watcher reports an app that stops running. This one is about to,
+    // because somebody here asked.
+    if (action !== "start") expecting(url, name);
     if (action === "upgrade") {
       json(res, 200, { jobId: await nas.startJob("app.upgrade", [name, {}]) });
       return true;
@@ -97,6 +101,7 @@ export async function handleAppRoutes(ctx: NasRouteContext): Promise<boolean> {
       // A custom app's settings *are* its compose file, and it goes back under
       // a different key than a catalog app's answers.
       const payload = custom ? { custom_compose_config: values } : { values };
+      expecting(url, name);
       json(res, 200, { jobId: await nas.startJob("app.update", [name, payload]) });
       return true;
     }
@@ -299,4 +304,10 @@ function credentialsIn(values: unknown): Array<{ path: string; key: string; valu
     seen.add(k);
     return true;
   });
+}
+
+/** Tell the watcher that the app named is about to change state on purpose. */
+function expecting(url: URL, app: string): void {
+  const conn = store.get(url.searchParams.get("c"));
+  if (conn) expectAppChange(conn.id, app);
 }

@@ -65,7 +65,154 @@ const shape = (d: Record<string, unknown>): Known => ({
   pool: (d.imported_zpool as string) ?? null,
 });
 
+/* ----------------------------------------- changes the console made itself */
+
+/**
+ * How long a stop, restart or update asked for from this console is taken to
+ * explain an app not running. Long enough for an image pull on a slow line;
+ * an app still down after it is worth saying something about.
+ */
+const EXPECTED_FOR = 10 * 60 * 1000;
+const expectedAppChange = new Map<string, number>();
+
+/**
+ * Somebody is about to stop, restart, update or reconfigure this app from the
+ * console. "The app stopped" is then not news to them: they are looking at
+ * the button they pressed.
+ */
+export function expectAppChange(connId: string, app: string, now = Date.now()): void {
+  expectedAppChange.set(`${connId}\n${app}`, now + EXPECTED_FOR);
+}
+
+function appChangeExpected(connId: string, app: string, now = Date.now()): boolean {
+  const key = `${connId}\n${app}`;
+  const until = expectedAppChange.get(key);
+  if (until === undefined) return false;
+  if (now <= until) return true;
+  expectedAppChange.delete(key);
+  return false;
+}
+
 /* --------------------------------------------------------------- raising */
+
+// Rank so "only tell me about problems" is a setting rather than an
+// all-or-nothing switch.
+const rank = { info: 0, warn: 1, bad: 2 };
+
+/** Stop trying after a day: by then the news is old and the channel is broken. */
+const GIVE_UP_AFTER = 24 * 60 * 60 * 1000;
+/** A minute, then two, four … up to an hour between attempts. */
+const retryDelay = (tries: number): number => Math.min(60_000 * 2 ** Math.max(0, tries - 1), 60 * 60 * 1000);
+
+/**
+ * The server to send a notice's mail through.
+ *
+ * Mail goes out through a NAS's own SMTP settings. The NAS the notice is
+ * about is the obvious one — unless it is not answering, which for "this NAS
+ * is not answering" is always. That mail used to be handed to the dead NAS,
+ * fail, and be logged where nobody looks. Another connected server will do;
+ * with none, the mail waits and is sent, marked as late, when one is back.
+ */
+function mailRoute(conn: store.Connection | undefined): store.Connection | null {
+  if (conn && store.clientFor(conn).connected) return conn;
+  return store.all().find((c) => store.clientFor(c).connected) ?? null;
+}
+
+/**
+ * Try everything a notice is still owed, and keep what failed for next time.
+ *
+ * A webhook that timed out once used to lose that notification for good: the
+ * failure was logged and the notice was already in the list, so it was never
+ * raised again. What is owed is now written down with the notice and tried
+ * again on later checks, less and less often, for a day.
+ */
+async function attemptDelivery(notice: settings.Notice, now = Date.now()): Promise<void> {
+  const owed = notice.pending;
+  if (!owed) return;
+  const cfg = settings.get().notify;
+  const payload = {
+    level: notice.level,
+    title: notice.title,
+    detail: notice.detail,
+    server: notice.server,
+    category: notice.category,
+  };
+
+  // Push first: it is the one somebody will actually see tonight, and it must
+  // not be held up by an SMTP server that is slow or misconfigured.
+  const hooksLeft: string[] = [];
+  for (const id of owed.hooks) {
+    const hook = (cfg.webhooks ?? []).find((h) => h.id === id);
+    // Removed or switched off since: nothing is owed to it any more.
+    if (!hook || !hook.enabled) continue;
+    try {
+      await webhooks.deliver(hook, payload, cfg.greetName || undefined);
+    } catch (e) {
+      // One dead webhook must not stop the others, or the email.
+      console.error(`[watch] webhook ${hook.kind} failed:`, e instanceof Error ? e.message : e);
+      hooksLeft.push(id);
+    }
+  }
+
+  let emailLeft = owed.email && cfg.email && cfg.recipients.length > 0;
+  if (emailLeft) {
+    const conn = store.all().find((c) => c.id === owed.conn);
+    const via = mailRoute(conn);
+    if (!via) {
+      console.error("[watch] could not send mail: no connected server to send it through; will try again");
+    } else {
+      const late = now - notice.at > 5 * 60 * 1000;
+      const about = conn?.name ?? notice.server;
+      try {
+        await store.clientFor(via).call(
+          "mail.send",
+          [
+            {
+              subject: `[${notice.server}] ${notice.title}`,
+              text:
+                `${notice.title}\n\n${notice.detail}\n\nSeen on ${about} at ${new Date(notice.at).toLocaleString()}.` +
+                (late ? "\n\nThis message is late: it could not be sent at the time." : "") +
+                (via.id !== conn?.id ? `\nSent through ${via.name}.` : ""),
+              to: cfg.recipients,
+            },
+          ],
+          20_000,
+        );
+        settings.markEmailed(notice.id);
+        emailLeft = false;
+      } catch (e) {
+        console.error("[watch] could not send mail:", e instanceof Error ? e.message : e);
+      }
+    }
+  }
+
+  if (!hooksLeft.length && !emailLeft) {
+    settings.setPending(notice.id, null);
+    return;
+  }
+  const tries = owed.tries + 1;
+  settings.setPending(notice.id, {
+    conn: owed.conn,
+    hooks: hooksLeft,
+    email: emailLeft,
+    tries,
+    nextAt: now + retryDelay(tries),
+  });
+}
+
+/** Deliveries that failed earlier and are due another attempt. */
+async function retryPending(now = Date.now()): Promise<void> {
+  for (const notice of settings.pendingEvents()) {
+    const owed = notice.pending!;
+    if (now - notice.at > GIVE_UP_AFTER) {
+      console.error(`[watch] gave up delivering "${notice.title}" after a day of trying`);
+      settings.setPending(notice.id, null);
+      continue;
+    }
+    if (now < owed.nextAt) continue;
+    await attemptDelivery(notice, now);
+  }
+}
 
 async function raise(
   conn: store.Connection,
@@ -84,42 +231,15 @@ async function raise(
   console.log(`[watch] ${conn.name}: ${n.title}`);
 
   const cfg = settings.get().notify;
+  const hooks = (cfg.webhooks ?? []).filter((h) => h.enabled && rank[n.level] >= rank[h.level]).map((h) => h.id);
+  const email = cfg.email && cfg.recipients.length > 0 && rank[n.level] >= rank[cfg.emailLevel];
+  if (!hooks.length && !email) return;
 
-  // Rank so "only tell me about problems" is a setting rather than an
-  // all-or-nothing switch.
-  const rank = { info: 0, warn: 1, bad: 2 };
-
-  // Push first: it is the one somebody will actually see tonight, and it must
-  // not be held up by an SMTP server that is slow or misconfigured.
-  for (const hook of cfg.webhooks ?? []) {
-    if (!hook.enabled || rank[n.level] < rank[hook.level]) continue;
-    try {
-      await webhooks.deliver(hook, { ...n, server: n.server ?? conn.name }, cfg.greetName || undefined);
-    } catch (e) {
-      // One dead webhook must not stop the others, or the email.
-      console.error(`[watch] webhook ${hook.kind} failed:`, e instanceof Error ? e.message : e);
-    }
-  }
-
-  if (!cfg.email || !cfg.recipients.length) return;
-  if (rank[n.level] < rank[cfg.emailLevel]) return;
-
-  try {
-    await store.clientFor(conn).call(
-      "mail.send",
-      [
-        {
-          subject: `[${n.server ?? conn.name}] ${n.title}`,
-          text: `${n.title}\n\n${n.detail}\n\nSeen on ${conn.name} at ${new Date().toLocaleString()}.`,
-          to: cfg.recipients,
-        },
-      ],
-      20_000,
-    );
-    settings.markEmailed(notice.id);
-  } catch (e) {
-    console.error("[watch] could not send mail:", e instanceof Error ? e.message : e);
-  }
+  // Written down as owed before the first attempt, so a failure — or the
+  // console stopping halfway through — leaves something to try again from.
+  const pending = { conn: conn.id, hooks, email, tries: 0, nextAt: 0 };
+  settings.setPending(notice.id, pending);
+  await attemptDelivery({ ...notice, pending });
 }
 
 /** A condition that has gone away: forget it so a recurrence is reported. */
@@ -226,11 +346,18 @@ async function checkPools(conn: store.Connection, nas: TrueNas): Promise<void> {
             const s = node.stats ?? {};
             const total = (s.read_errors ?? 0) + (s.write_errors ?? 0) + (s.checksum_errors ?? 0);
             const name = node.disk ?? node.device;
-            if (name && total > 0) {
+            const key = `zfs:errors:${p.name}:${name}`;
+            if (name && total === 0) {
+              // Back to zero means somebody cleared the counters or replaced
+              // the drive. Forgetting the notice then is what lets the next
+              // error on this member be reported; it used to stay for good,
+              // so a drive only ever got one warning in its life.
+              clear(key);
+            } else if (name) {
               await raise(conn, {
                 level: "bad",
                 category: "zfs",
-                key: `zfs:errors:${p.name}:${name}`,
+                key,
                 title: `${name} is returning errors in ${p.name}`,
                 detail:
                   `${s.read_errors ?? 0} read, ${s.write_errors ?? 0} write, ${s.checksum_errors ?? 0} checksum ` +
@@ -311,6 +438,9 @@ async function checkApps(conn: store.Connection, nas: TrueNas): Promise<void> {
       const was = before.get(name);
       const key = `app:down:${name}`;
       if (was === "RUNNING" && state !== "RUNNING") {
+        // Stopped, restarted or updated from this console a moment ago: the
+        // person who did it does not need telling.
+        if (appChangeExpected(conn.id, name)) continue;
         await raise(conn, {
           level: "bad",
           category: "app",
@@ -405,6 +535,14 @@ async function checkConsoleRelease(): Promise<void> {
 
 async function pollOnce(): Promise<void> {
   const cfg = settings.get().notify.watch;
+
+  // Before the checks: one of them may be about to clear a condition, and a
+  // notice that was never delivered should go out, late, rather than vanish.
+  try {
+    await retryPending();
+  } catch (e) {
+    console.error("[watch] retrying deliveries:", e instanceof Error ? e.message : e);
+  }
 
   // Not inside the loop below: a release of this console is not a property of
   // any one NAS, and checking once per configured server would announce it
