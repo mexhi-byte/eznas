@@ -6,6 +6,24 @@ Versions follow [semantic versioning](https://semver.org/), loosely: the
 console is pre-1.0, so a minor bump may still change behaviour you relied on.
 Anything that does is called out under **Changed** or **Upgrading**.
 
+## Unreleased
+
+### Fixed
+
+- **Running `install.sh` on a NAS where EzNAS was installed as a Custom App
+  made every saved server unreadable.** The app keeps its own key beside its
+  data; the script saw no env file, took it for a new install and wrote a new
+  `SESSION_SECRET`, which overrides that key. It also printed a first password
+  for an account that already had a different one. The script now recognises a
+  data folder that has been used: it writes no password and no new secret, and
+  carries over a `SESSION_SECRET` the running container was given.
+
+  **If this already happened to you** — saved servers stopped connecting after
+  you ran the script — remove the `SESSION_SECRET` line from
+  `/mnt/<pool>/eznas/eznas.env` and run the script again. The script now
+  points this out when it sees both a secret in the env file and a key in the
+  data folder. API keys you re-entered in between will need entering once more.
+
 ## 1.1.0 — 2026-12-12
 
 A security audit of the whole console, and the first thing the roadmap listed

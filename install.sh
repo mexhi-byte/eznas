@@ -151,10 +151,14 @@ if [ -n "$POOL" ] && [ ! -d "/mnt/${POOL}" ]; then
   die "There is no pool mounted at /mnt/${POOL}."
 fi
 
+# Where the container that is running now keeps its data, if there is one.
+# Asked once, here, because it answers two questions: where an update goes,
+# and (further down) whose settings a data folder was written under.
+EXISTING="$(docker inspect -f '{{ range .Mounts }}{{ if eq .Destination "/data" }}{{ .Source }}{{ end }}{{ end }}' "$CONTAINER" 2>/dev/null || true)"
+
 if [ -z "$BASE" ]; then
   if [ -z "$POOL" ]; then
     # An existing install knows where it lives; only a new one has to be told.
-    EXISTING="$(docker inspect -f '{{ range .Mounts }}{{ if eq .Destination "/data" }}{{ .Source }}{{ end }}{{ end }}' "$CONTAINER" 2>/dev/null || true)"
     if [ -n "$EXISTING" ]; then
       BASE="$(dirname "$EXISTING")"
       note "Updating the install already at $BASE"
@@ -253,8 +257,69 @@ fi
 # never be regenerated: the console derives the encryption key for stored API
 # keys and NAS passwords from it, so a new one does not just sign people out —
 # it makes every saved credential unreadable.
+#
+# "Once" has to mean once per data folder, not once per env file. A console
+# installed as a TrueNAS Custom App has no env file at all: it generated its
+# own secret and keeps it beside the data, as connections.json.key. This
+# script used to see no env file there, call it a new install and write a
+# fresh SESSION_SECRET — and one in the environment wins over the kept file,
+# so every stored API key stopped decrypting. It also printed a first password
+# for an account that already existed under a different one.
+#
+# So a data folder that has been used is adopted, not initialised:
+#   - no password, because the accounts are already there;
+#   - no new secret. If the container running on that folder was given one
+#     (the Custom App YAML allows it), that same one is carried over;
+#     otherwise none is written and the console goes on reading its key file.
 NEW_INSTALL="no"
-if [ ! -f "$ENV_FILE" ]; then
+ADOPTED="no"
+if [ -e "${DATA}/accounts.json" ] || [ -e "${DATA}/connections.json" ] || [ -e "${DATA}/connections.json.key" ]; then
+  HAS_DATA="yes"
+else
+  HAS_DATA="no"
+fi
+
+if [ ! -f "$ENV_FILE" ] && [ "$HAS_DATA" = "yes" ]; then
+  ADOPTED="yes"
+  say "Found a console's data already in ${DATA}"
+  note "Keeping its accounts and its key. Sign in as you did before."
+  [ -z "$PASSWORD" ] || warn "--password was ignored: the accounts already exist."
+  [ "$USERNAME" = "admin" ] || warn "--username was ignored: the accounts already exist."
+
+  # Only from a container that is running on this very folder. A secret taken
+  # from one that keeps its data somewhere else would be the wrong one.
+  KEPT_SECRET=""
+  if [ -n "$EXISTING" ] && [ "${EXISTING%/}" = "${DATA%/}" ]; then
+    KEPT_SECRET="$(docker inspect -f '{{ range .Config.Env }}{{ println . }}{{ end }}' "$CONTAINER" 2>/dev/null | sed -n 's/^SESSION_SECRET=//p' | head -n1 || true)"
+  fi
+  if [ -z "$KEPT_SECRET" ] && [ ! -e "${DATA}/connections.json.key" ] && [ -e "${DATA}/connections.json" ]; then
+    warn "There is no key file in ${DATA} and no running console to read a SESSION_SECRET from."
+    warn "If the old one was started with a SESSION_SECRET, add that line to ${ENV_FILE}"
+    warn "and run this again — without it the saved servers will need their API keys re-entered."
+  fi
+
+  umask 077
+  {
+    echo "# EzNAS. Written by install.sh; edit if you like, it is not overwritten."
+    echo "#"
+    echo "# This install took over a data folder that was already in use, so there"
+    echo "# is no first password here: the accounts are in the data folder."
+    if [ -n "$KEPT_SECRET" ]; then
+      echo "#"
+      echo "# SESSION_SECRET is the one the console was already running with. Stored"
+      echo "# API keys and NAS passwords are encrypted with it. Changing it signs"
+      echo "# everyone out AND makes every saved credential unreadable."
+      printf 'SESSION_SECRET=%s\n' "$KEPT_SECRET"
+    else
+      echo "#"
+      echo "# There is no SESSION_SECRET either, on purpose: the console keeps its own"
+      echo "# in data/connections.json.key. Adding one here would override that file"
+      echo "# and make every saved credential unreadable."
+    fi
+    echo "RELEASE_CHANNEL=container"
+  } > "$ENV_FILE"
+  chmod 600 "$ENV_FILE"
+elif [ ! -f "$ENV_FILE" ]; then
   NEW_INSTALL="yes"
   [ -n "$PASSWORD" ] || PASSWORD="$(head -c 18 /dev/urandom | base64 | tr -d '/+=' | head -c 20)"
   umask 077
@@ -272,6 +337,13 @@ ENVFILE
   chmod 600 "$ENV_FILE"
 else
   note "Keeping the settings already in ${ENV_FILE}"
+  # What an earlier version of this script left behind when run over a Custom
+  # App: a secret in the env file overriding the one the data was written under.
+  if [ -e "${DATA}/connections.json.key" ] && grep -q '^SESSION_SECRET=.' "$ENV_FILE"; then
+    warn "${ENV_FILE} sets SESSION_SECRET, and ${DATA} also holds a key of its own."
+    warn "The env file wins. If saved servers stopped connecting after this script was"
+    warn "first run here, remove the SESSION_SECRET line from the env file and run again."
+  fi
 fi
 
 # ---------------------------------------------------------------- data
@@ -333,6 +405,8 @@ if [ "$NEW_INSTALL" = "yes" ]; then
   echo
   note "Then add your NAS under Settings → Servers, with an API key from"
   note "TrueNAS → Credentials → Local Users → API keys."
+elif [ "$ADOPTED" = "yes" ]; then
+  note "Sign in with the account you already had. No password was changed."
 fi
 echo
 note "Update    sudo $0            (re-run; pulls the newest release, your data is kept)"
