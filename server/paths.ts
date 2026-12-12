@@ -1,5 +1,5 @@
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 /**
  * Where the console keeps its own state.
@@ -32,4 +32,22 @@ export function dataDir(): string {
 export function dataFile(envName: string, filename: string): string {
   const own = process.env[envName]?.trim();
   return own || join(dataDir(), filename);
+}
+
+/**
+ * Write a state file so that it is either the old contents or the new, never
+ * half of one.
+ *
+ * writeFileSync truncates and then writes. A crash, a full disk or a pulled
+ * plug between the two leaves an empty or cut-off file, and the next start
+ * reads that as "no accounts" or "no servers" — which looks exactly like data
+ * loss, and for accounts used to end with a fresh admin being generated over
+ * the top. Writing beside the file and renaming over it is atomic on every
+ * filesystem this runs on.
+ */
+export function writeState(file: string, contents: string | Buffer): void {
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}`;
+  writeFileSync(tmp, contents, { mode: 0o600 });
+  renameSync(tmp, file);
 }

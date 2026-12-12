@@ -11,6 +11,8 @@ export interface ConsoleAccount {
   recoveryRemaining: number;
   createdAt: number;
   lastSeen: number | null;
+  /** Folders a viewer is confined to in the file browser. Empty means all of them. */
+  folders: string[];
 }
 
 /**
@@ -72,6 +74,11 @@ export function ConsoleUsersTab({ meUsername }: { meUsername: string }) {
                       <span className={`pill ${a.role === "admin" ? "warn" : "mute"}`}>
                         {a.role === "admin" ? "everything" : "view only"}
                       </span>
+                      {a.role === "viewer" && a.folders.length > 0 && (
+                        <span className="pill info" style={{ marginLeft: 6 }} title={a.folders.join("\n")}>
+                          {a.folders.length === 1 ? "1 folder" : `${a.folders.length} folders`}
+                        </span>
+                      )}
                     </td>
                     <td style={{ color: a.mfa ? "var(--ok)" : "var(--faint)" }}>
                       {a.mfa ? `on · ${a.recoveryRemaining} codes left` : "off"}
@@ -164,16 +171,27 @@ function AccountForm({
   const [password, setPassword] = useState("");
   const [currentPassword, setCurrentPassword] = useState("");
   const [role, setRole] = useState<"admin" | "viewer">(account?.role ?? "viewer");
+  const [folders, setFolders] = useState((account?.folders ?? []).join("\n"));
+  // One folder to a line. Sent only for a viewer: an administrator is never
+  // confined, and saying otherwise in the form would be a promise nobody keeps.
+  const folderList =
+    role === "viewer"
+      ? folders
+          .split("\n")
+          .map((f) => f.trim())
+          .filter(Boolean)
+      : [];
 
   const { busy, error, submit } = useSubmit(async () => {
     if (account) {
       await put(`/api/accounts/${account.id}`, {
         username,
         role,
+        folders: folderList,
         ...(password ? { password, ...(isMe ? { currentPassword } : {}) } : {}),
       });
     } else {
-      await post("/api/accounts", { username, password, role });
+      await post("/api/accounts", { username, password, role, folders: folderList });
     }
     onSaved();
   });
@@ -240,6 +258,27 @@ function AccountForm({
           <option value="viewer">View only</option>
         </Select>
       </Field>
+
+      {role === "viewer" && (
+        <Field
+          label="Folders they can open"
+          hint={
+            "One to a line, for example /mnt/tank/family/ana. Leave it empty and they can open every folder. " +
+            "With folders listed, Files shows them those and nothing beside them — enforced by the server. " +
+            "Pool, share and app names on the other pages stay visible."
+          }
+        >
+          <textarea
+            className="input"
+            rows={3}
+            value={folders}
+            onChange={(e) => setFolders(e.target.value)}
+            placeholder="every folder"
+            spellCheck={false}
+            style={{ fontFamily: "var(--mono, monospace)", resize: "vertical" }}
+          />
+        </Field>
+      )}
 
       {error && <ErrorBanner>{error}</ErrorBanner>}
     </Modal>

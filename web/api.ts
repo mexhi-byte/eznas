@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-export class ApiError extends Error {}
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status = 0,
+    /** Whatever else the console said alongside the sentence. */
+    readonly body: Record<string, unknown> = {},
+  ) {
+    super(message);
+  }
+}
 
 /**
  * Which NAS the console is pointed at.
@@ -26,15 +35,34 @@ export function withConn(path: string): string {
 async function request<T>(rawPath: string, init?: RequestInit): Promise<T> {
   const path = withConn(rawPath);
   const res = await fetch(path, { credentials: "same-origin", ...init });
-  if (res.status === 401) {
+  /*
+   * Signing in answers 401 for three different reasons — a wrong password, a
+   * code not yet given, a wrong code — and each carries its own sentence. All
+   * three used to be swallowed here and replaced with "Not signed in.", so a
+   * wrong password said nothing useful and an account with a second factor
+   * was never asked for its code: it could not sign in at all.
+   */
+  if (res.status === 401 && !rawPath.startsWith("/api/login")) {
     // A session that expired while a tab sat open should return the operator to
     // the password prompt, not paint every panel with an error.
     window.dispatchEvent(new Event("tnui:signed-out"));
-    throw new ApiError("Not signed in.");
+    throw new ApiError("Not signed in.", 401);
   }
   const text = await res.text();
-  const body = text ? JSON.parse(text) : {};
-  if (!res.ok) throw new ApiError(body.error ?? `Request failed (${res.status}).`);
+  let body: Record<string, unknown> = {};
+  try {
+    body = text ? JSON.parse(text) : {};
+  } catch {
+    // A proxy in front of the console answered instead of the console, with
+    // its own page. "Unexpected token <" helps nobody.
+    throw new ApiError(
+      res.ok
+        ? "The console sent an answer that could not be read."
+        : `The request did not reach the console (${res.status}). If it is behind a proxy or tunnel, check that first.`,
+      res.status,
+    );
+  }
+  if (!res.ok) throw new ApiError(String(body.error ?? `Request failed (${res.status}).`), res.status, body);
   return body as T;
 }
 
@@ -71,14 +99,32 @@ export interface Job {
  */
 export function watchJob(jobId: number, onUpdate: (j: Job) => void): () => void {
   let stop = false;
+  let misses = 0;
   (async () => {
     while (!stop) {
       try {
         const j = await get<Job>(`/api/jobs/${jobId}`);
+        misses = 0;
         onUpdate(j);
         if (["SUCCESS", "FAILED", "ABORTED"].includes(j.state)) return;
-      } catch {
-        // A transient failure while the NAS is busy is not the job failing.
+      } catch (e) {
+        // A transient failure while the NAS is busy is not the job failing —
+        // but a minute of nothing else is not transient, and a signed-out tab
+        // will never hear back. Say so rather than showing "starting…" forever.
+        misses += 1;
+        const signedOut = e instanceof ApiError && e.status === 401;
+        if (signedOut || misses >= 40) {
+          onUpdate({
+            id: jobId,
+            method: "",
+            state: "FAILED",
+            progress: {},
+            error: signedOut
+              ? "You were signed out while this was running. It may still be going on the NAS."
+              : "The console lost track of this. It may still be running on the NAS; check there before trying again.",
+          });
+          return;
+        }
       }
       await new Promise((r) => setTimeout(r, 1500));
     }
@@ -98,7 +144,15 @@ export function useResource<T>(path: string, intervalMs = 10_000) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const alive = useRef(true);
+  /*
+   * The path the hook is showing *now*. One shared "alive" flag was not enough:
+   * changing the path re-armed it, so a slow answer for the old path arrived,
+   * found the flag true and was shown under the new one. In the file browser
+   * that was folder A's contents under folder B's name, with Upload and New
+   * folder aimed at B.
+   */
+  const current = useRef<string | null>(path);
+  const [shownFor, setShownFor] = useState<string | null>(null);
 
   const reload = useCallback(async () => {
     // An empty path means "not wanted yet" — cards that can show history only
@@ -107,35 +161,35 @@ export function useResource<T>(path: string, intervalMs = 10_000) {
       setLoading(false);
       return;
     }
+    const asked = path;
     try {
-      const next = await get<T>(path);
-      if (!alive.current) return;
+      const next = await get<T>(asked);
+      if (current.current !== asked) return;
       setData(next);
+      setShownFor(asked);
       setError(null);
     } catch (e) {
-      if (!alive.current) return;
+      if (current.current !== asked) return;
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      if (alive.current) setLoading(false);
+      if (current.current === asked) setLoading(false);
     }
   }, [path]);
 
   useEffect(() => {
-    alive.current = true;
+    current.current = path;
     setLoading(true);
+    setError(null);
     void reload();
-    if (!intervalMs)
-      return () => {
-        alive.current = false;
-      };
-    const t = setInterval(() => void reload(), intervalMs);
+    const t = intervalMs ? setInterval(() => void reload(), intervalMs) : null;
     return () => {
-      alive.current = false;
-      clearInterval(t);
+      current.current = null;
+      if (t) clearInterval(t);
     };
-  }, [reload, intervalMs]);
+  }, [reload, intervalMs, path]);
 
-  return { data, error, loading, reload };
+  // What was loaded for another path is not this path's data.
+  return { data: shownFor === path ? data : null, error, loading, reload };
 }
 
 export interface Realtime {

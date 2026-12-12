@@ -2,7 +2,9 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { dataFile } from "../paths.js";
-import { confirmed } from "../http.js";
+import { confirmed, HttpError } from "../http.js";
+import { cookieHeader, issue } from "../auth.js";
+import { normaliseFolders } from "../scopes.js";
 import * as store from "../store.js";
 import * as settings from "../settings.js";
 import * as watcher from "../monitors.js";
@@ -24,16 +26,28 @@ import type { ConsoleRouteContext } from "./context.js";
  */
 
 /** An in-flight 2FA enrolment, held only until it is confirmed or expires. */
-let pendingMfa: { secret: string; at: number; accountId: string } | null = null;
+// One per account. A single slot meant two people enrolling at the same time
+// each overwrote the other's secret, and the first to type a code was told it
+// was wrong.
+const pendingMfa = new Map<string, { secret: string; at: number }>();
+
+/** What only an administrator may ask for, even as a read. */
+function adminOnly(me: { role: string }): void {
+  if (me.role !== "admin") throw new HttpError("Only an administrator can do that.", 403);
+}
+
+let updateCheck: { at: number; value: Awaited<ReturnType<typeof selfUpdate.check>> } | null = null;
 
 export async function handleConsoleRoutes(ctx: ConsoleRouteContext): Promise<boolean> {
   const { path, method, url, req, res, me } = ctx;
+  const isAdmin = me.role === "admin";
 
   /* --- console accounts --- */
 
   if (path === "/api/accounts") {
     if (method === "GET") {
-      json(res, 200, accounts.all().map(accounts.publicView));
+      // A viewer sees their own account, not the household's list of names.
+      json(res, 200, (isAdmin ? accounts.all() : [me]).map(accounts.publicView));
       return true;
     }
     if (method === "POST") {
@@ -46,6 +60,7 @@ export async function handleConsoleRoutes(ctx: ConsoleRouteContext): Promise<boo
             username: str(b, "username"),
             password: str(b, "password"),
             role: b.role === "viewer" ? "viewer" : "admin",
+            folders: normaliseFolders(b.folders),
           }),
         ),
       );
@@ -58,25 +73,40 @@ export async function handleConsoleRoutes(ctx: ConsoleRouteContext): Promise<boo
     const id = accountMatch[1];
     if (method === "PUT") {
       const b = await bodyOf(req);
+      const password = optStr(b, "password");
       // Changing your own password means proving you know the current one. A
       // signed-in session is not proof: it is what an unlocked laptop hands to
       // whoever walks past it.
-      if (id === me.id && optStr(b, "password")) {
+      if (id === me.id && password) {
         if (!accounts.authenticate(me.username, String(b.currentPassword ?? ""))) {
           throw new Error("Enter your current password to change it.");
         }
       }
-      json(
-        res,
-        200,
-        accounts.publicView(
-          accounts.update(id, {
-            username: optStr(b, "username"),
-            password: optStr(b, "password"),
-            role: b.role === "viewer" ? "viewer" : b.role === "admin" ? "admin" : undefined,
-          }),
-        ),
+      /*
+       * An account that is not an administrator reaches this for one reason:
+       * its own password. Everything else in the body is dropped rather than
+       * trusted — a viewer who could send "role": "admin" here would be one.
+       */
+      if (!isAdmin && !password) throw new HttpError("Only an administrator can change that.", 403);
+      const updated = accounts.update(
+        id,
+        isAdmin
+          ? {
+              username: optStr(b, "username"),
+              password,
+              role: b.role === "viewer" ? "viewer" : b.role === "admin" ? "admin" : undefined,
+              folders: b.folders === undefined ? undefined : normaliseFolders(b.folders),
+            }
+          : { password },
       );
+      // Changing a password ends every session the account had, this one
+      // included. Whoever just proved they know both passwords gets a new one
+      // in the same breath instead of being bounced to the sign-in page.
+      const headers: Record<string, string> =
+        id === me.id
+          ? { "set-cookie": cookieHeader(issue(updated.id, accounts.epochOf(updated)), ctx.secure === true) }
+          : {};
+      json(res, 200, accounts.publicView(updated), headers);
       return true;
     }
     if (method === "DELETE") {
@@ -91,7 +121,7 @@ export async function handleConsoleRoutes(ctx: ConsoleRouteContext): Promise<boo
 
   if (path === "/api/settings") {
     if (method === "GET") {
-      json(res, 200, settings.publicView());
+      json(res, 200, settings.publicView(isAdmin));
       return true;
     }
     if (method === "PUT") {
@@ -182,7 +212,7 @@ export async function handleConsoleRoutes(ctx: ConsoleRouteContext): Promise<boo
     // The secret is handed out once, here, so it can be shown as a QR code. It
     // is only persisted when a valid code proves the app holds the same one.
     const secret = generateSecret();
-    pendingMfa = { secret, at: Date.now(), accountId: me.id };
+    pendingMfa.set(me.id, { secret, at: Date.now() });
     json(res, 200, { secret, uri: provisioningUri(secret, me.username, "TrueNAS console") });
     return true;
   }
@@ -191,15 +221,17 @@ export async function handleConsoleRoutes(ctx: ConsoleRouteContext): Promise<boo
     const b = await bodyOf(req);
     // Tied to the account that started it, so one person's enrolment can never
     // be completed onto somebody else's account.
-    if (!pendingMfa || pendingMfa.accountId !== me.id || Date.now() - pendingMfa.at > 10 * 60_000) {
+    const pending = pendingMfa.get(me.id);
+    if (!pending || Date.now() - pending.at > 10 * 60_000) {
+      pendingMfa.delete(me.id);
       throw new Error("That enrolment expired. Start again.");
     }
-    if (!verifyTotp(pendingMfa.secret, String(b.code ?? ""))) {
+    if (!verifyTotp(pending.secret, String(b.code ?? ""))) {
       throw new Error("That code is not right. Check the clock on your phone and try again.");
     }
     const codes = recoveryCodes();
-    accounts.setMfa(me.id, pendingMfa.secret, codes);
-    pendingMfa = null;
+    accounts.setMfa(me.id, pending.secret, codes);
+    pendingMfa.delete(me.id);
     // Shown once. Storing them in the clear to display later would defeat the
     // point of hashing them.
     json(res, 200, { ok: true, recovery: codes });
@@ -222,7 +254,12 @@ export async function handleConsoleRoutes(ctx: ConsoleRouteContext): Promise<boo
 
   if (path === "/api/console/update") {
     if (method === "GET") {
-      json(res, 200, await selfUpdate.check(VERSION));
+      // Kept for ten minutes. GitHub allows 60 unauthenticated requests an hour
+      // per address, and this is asked for by every browser that opens Settings.
+      if (!updateCheck || Date.now() - updateCheck.at > 10 * 60_000 || url.searchParams.has("fresh")) {
+        updateCheck = { at: Date.now(), value: await selfUpdate.check(VERSION) };
+      }
+      json(res, 200, updateCheck.value);
       return true;
     }
     if (method === "POST") {
@@ -251,6 +288,14 @@ export async function handleConsoleRoutes(ctx: ConsoleRouteContext): Promise<boo
    * like the API key itself: admin only, and the browser is told so.
    */
   if (path === "/api/console/export" && method === "GET") {
+    /*
+     * The one read that must not be a viewer's. This file holds the stored
+     * API keys *and*, beside them, the key they are encrypted with — together
+     * they are root on every NAS the console knows — plus every account's
+     * password hash and the secret that signs sessions. "A viewer may read"
+     * made it a download link for all of that.
+     */
+    adminOnly(me);
     const files: Record<string, string> = {};
     for (const [name, file] of Object.entries(exportable())) {
       if (existsSync(file)) files[name] = readFileSync(file).toString("base64");

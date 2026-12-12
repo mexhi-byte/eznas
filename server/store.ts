@@ -1,9 +1,8 @@
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from "node:crypto";
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
-import { dirname } from "node:path";
+import { readFileSync, existsSync } from "node:fs";
 import { TrueNas } from "./truenas.js";
 import { LEGACY_DEV_SECRET, keyFrom, resolveSecret } from "./secret.js";
-import { dataFile } from "./paths.js";
+import { dataFile, writeState } from "./paths.js";
 
 /**
  * Where TrueNAS servers are configured.
@@ -140,8 +139,7 @@ function load(): void {
 }
 
 function save(): void {
-  mkdirSync(dirname(FILE), { recursive: true });
-  writeFileSync(FILE, JSON.stringify(connections, null, 2), { mode: 0o600 });
+  writeState(FILE, JSON.stringify(connections, null, 2));
 }
 
 /**

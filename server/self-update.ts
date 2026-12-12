@@ -138,7 +138,9 @@ export async function check(current: string, channel: string = CHANNEL): Promise
  * and every step here is something an operator could type themselves.
  */
 export async function apply(tag: string, onLine: (line: string) => void): Promise<void> {
-  if (!/^[\w.\-/]{1,64}$/.test(tag)) throw new Error("That does not look like a release tag.");
+  // Starts with a letter or digit: a tag beginning with a dash is an option to
+  // git, not a tag.
+  if (!/^[A-Za-z0-9][\w.\-/]{0,63}$/.test(tag)) throw new Error("That does not look like a release tag.");
   const ability = selfUpdateAbility(CHANNEL, existsSync(join(ROOT, ".git")));
   if (!ability.canSelfUpdate) throw new Error(ability.reason ?? "This copy cannot update itself.");
 

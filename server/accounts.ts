@@ -1,10 +1,9 @@
 import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { copyFileSync, existsSync, readFileSync } from "node:fs";
 import { firstRunNotice, generatedPassword } from "./accounts-bootstrap.js";
 import { createHash } from "node:crypto";
 import { encrypt, decrypt } from "./store.js";
-import { dataFile } from "./paths.js";
+import { dataFile, writeState } from "./paths.js";
 
 /**
  * Who may sign in to this console.
@@ -38,6 +37,17 @@ export interface Account {
    * prompt the browser can skip is not a requirement.
    */
   mustChangePassword?: boolean;
+  /**
+   * Counts the times every session for this account has been ended at once.
+   *
+   * A session cookie is signed, not stored, so there is nothing to delete when
+   * a password changes. The cookie carries the number it was issued under and
+   * is refused once the account has moved past it — which is what makes
+   * "change the password" also mean "sign out whoever else knew the old one".
+   */
+  sessionEpoch?: number;
+  /** Folders a viewer is confined to. Empty or absent means no restriction. */
+  folders?: string[];
 }
 
 export interface PublicAccount {
@@ -48,6 +58,7 @@ export interface PublicAccount {
   recoveryRemaining: number;
   createdAt: number;
   lastSeen: number | null;
+  folders: string[];
 }
 
 const FILE = dataFile("ACCOUNTS_FILE", "accounts.json");
@@ -74,8 +85,7 @@ function verifyPassword(password: string, stored: string): boolean {
 /* -------------------------------------------------------------- persistence */
 
 function save(): void {
-  mkdirSync(dirname(FILE), { recursive: true });
-  writeFileSync(FILE, JSON.stringify(accounts, null, 2), { mode: 0o600 });
+  writeState(FILE, JSON.stringify(accounts, null, 2));
 }
 
 /**
@@ -92,7 +102,19 @@ export function init(legacyMfa?: Account["mfa"]): void {
     try {
       accounts = JSON.parse(readFileSync(FILE, "utf8"));
     } catch (e) {
-      console.error("[accounts] unreadable, starting empty:", e);
+      /*
+       * Kept, not overwritten. Starting empty means a first admin is created
+       * below and saved over this file — and a file that was one stray byte
+       * away from readable, holding every account and second factor, would be
+       * gone for good.
+       */
+      const aside = `${FILE}.unreadable-${Date.now()}`;
+      try {
+        copyFileSync(FILE, aside);
+      } catch {
+        /* nothing more to be done about it here */
+      }
+      console.error(`[accounts] unreadable, starting empty. The old file was kept as ${aside}:`, e);
       accounts = [];
     }
   }
@@ -148,7 +170,25 @@ export const publicView = (a: Account): PublicAccount => ({
   recoveryRemaining: a.mfa.recoveryHashes.length,
   createdAt: a.createdAt,
   lastSeen: a.lastSeen,
+  folders: a.folders ?? [],
 });
+
+export const epochOf = (a: Account): number => a.sessionEpoch ?? 0;
+
+/** The account a session still stands for, or undefined once it has been ended. */
+export function forSession(session: { accountId: string; epoch: number } | null): Account | undefined {
+  if (!session) return undefined;
+  const account = byId(session.accountId);
+  return account && epochOf(account) === session.epoch ? account : undefined;
+}
+
+/** End every session this account has, everywhere. */
+export function endSessions(id: string): void {
+  const account = byId(id);
+  if (!account) return;
+  account.sessionEpoch = epochOf(account) + 1;
+  save();
+}
 
 /**
  * Check a username and password.
@@ -168,7 +208,7 @@ export function authenticate(username: string, password: string): Account | null
 
 /* ------------------------------------------------------------------ writing */
 
-export function create(input: { username: string; password: string; role: Role }): Account {
+export function create(input: { username: string; password: string; role: Role; folders?: string[] }): Account {
   const username = input.username.trim();
   if (!/^[a-zA-Z0-9._-]{2,32}$/.test(username)) {
     throw new Error("A username can use letters, numbers, dot, dash and underscore, 2 to 32 characters.");
@@ -184,13 +224,17 @@ export function create(input: { username: string; password: string; role: Role }
     mfa: { enabled: false, secretEnc: null, recoveryHashes: [] },
     createdAt: Date.now(),
     lastSeen: null,
+    ...(input.folders?.length ? { folders: input.folders } : {}),
   };
   accounts.push(account);
   save();
   return account;
 }
 
-export function update(id: string, patch: { username?: string; password?: string; role?: Role }): Account {
+export function update(
+  id: string,
+  patch: { username?: string; password?: string; role?: Role; folders?: string[] },
+): Account {
   const account = byId(id);
   if (!account) throw new Error("No such account.");
 
@@ -205,6 +249,8 @@ export function update(id: string, patch: { username?: string; password?: string
   if (patch.password) {
     requireStrong(patch.password);
     account.hash = hashPassword(patch.password);
+    // Whoever knew the old password is signed out with it.
+    account.sessionEpoch = epochOf(account) + 1;
     // Whoever set this chose it, so the console has nothing left to insist on.
     delete account.mustChangePassword;
   }
@@ -215,7 +261,11 @@ export function update(id: string, patch: { username?: string; password?: string
       throw new Error("This is the only administrator. Make somebody else an administrator first.");
     }
     account.role = patch.role;
+    // A role is read on every request, but a demotion should not leave an
+    // open root shell behind it.
+    account.sessionEpoch = epochOf(account) + 1;
   }
+  if (patch.folders !== undefined) account.folders = patch.folders;
   save();
   return account;
 }

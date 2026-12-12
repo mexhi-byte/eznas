@@ -8,6 +8,7 @@ import { request } from "node:https";
 import { connectPinned, httpBase } from "./pinned.js";
 import type { TrueNas } from "./truenas.js";
 import type { Connection } from "./store.js";
+import { contentDisposition } from "./http.js";
 
 /**
  * Serving file contents out of the NAS.
@@ -210,7 +211,7 @@ export async function streamThrough(
   res.writeHead(200, {
     "content-type": contentType(name),
     // inline so the browser renders it; attachment when it was asked for.
-    "content-disposition": `${opts.download ? "attachment" : "inline"}; filename="${name.replace(/"/g, "")}"`,
+    "content-disposition": contentDisposition(opts.download ? "attachment" : "inline", name),
     "cache-control": "private, max-age=300",
     ...(upstream.headers["content-length"] ? { "content-length": upstream.headers["content-length"] } : {}),
   });

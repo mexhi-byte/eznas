@@ -35,6 +35,9 @@ export function isNetwork(value: string): boolean {
   const prefix = value.slice(at + 1);
   if (!/^\d{1,3}$/.test(prefix)) return false;
   const bits = Number(prefix);
+  // A prefix of zero is every address there is. The dialog exists to refuse
+  // an export open to the whole network; "0.0.0.0/0" is that, spelled out.
+  if (bits === 0) return false;
   if (isIpv4(addr)) return bits <= 32;
   // IPv6, loosely: hex groups and at most one "::". Anything this lets through
   // the NAS rejects itself, with its own message.

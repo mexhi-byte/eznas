@@ -1,4 +1,4 @@
-import { runCapture, safePath, shellQuote } from "./nas-exec.js";
+import { runCapture, safeArg, safePath, shellQuote } from "./nas-exec.js";
 import type { TrueNas } from "./truenas.js";
 import type { Connection } from "./store.js";
 
@@ -55,7 +55,10 @@ export const hitFor = (path: string): Hit => ({ path, name: nameOf(path), dir: d
  * otherwise read the brackets as a character class and match nothing.
  */
 export function findCommand(root: string, query: string): string {
-  const pattern = `*${query.replace(/[*?[\]\\]/g, "\\$&")}*`;
+  // Quoting is not enough on its own: this line is typed into a terminal, and
+  // a control character in the query is acted on by the shell's line editor
+  // before any quote is parsed. See safeArg.
+  const pattern = `*${safeArg(query, "That search").replace(/[*?[\]\\]/g, "\\$&")}*`;
   return `find ${shellQuote(safePath(root))} -iname ${shellQuote(pattern)} -print0 2>/dev/null`;
 }
 

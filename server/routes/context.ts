@@ -19,6 +19,8 @@ export interface NasRouteContext {
   nas: TrueNas;
   /** The signed-in console account. Every route here runs as somebody. */
   me: Account;
+  /** Whether the browser reached the console over HTTPS, for cookies this route sets. */
+  secure?: boolean;
 }
 
 /** The routes that belong to the console itself rather than to a NAS. */

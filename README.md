@@ -173,9 +173,16 @@ Read this part.
 - **Console accounts are not NAS accounts.** They are local to this app, scrypt-hashed in
   `data/accounts.json`, with roles of `admin` or `viewer`. The viewer role is enforced at the API,
   not by hiding buttons — every non-`GET` request from a viewer is refused.
-- **A viewer can still read every file** through the browser, because the console acts with the NAS's
-  API key regardless of who is signed in. Folder permissions govern SMB, NFS and apps — not what the
-  console itself can see.
+- **A viewer can read every file unless you say which folders are theirs.** The console acts with the
+  NAS's API key regardless of who is signed in, so folder permissions on the NAS govern SMB, NFS and
+  apps — not what the console can see. Settings → People → edit a viewer → _Folders they can open_
+  confines that account's file browser to the folders listed, enforced on the server. Pool, share and
+  app names on the other pages stay visible to every account; app passwords, job results and the
+  console's own backup are administrators only.
+- **Give the console a hostname of its own if you can.** Browsers treat every port on one host as
+  the same site. The console refuses a terminal opened by another origin, but a console at
+  `nas.example.com` beside apps at `nas.example.com:8096` shares more with them than one at
+  `console.example.com` does.
 - **The optional stored NAS password** is only needed for move, rename and delete, because TrueNAS's
   API has no call for any of them and they have to run as shell commands. It is AES-256-GCM encrypted
   at rest, never returned to the browser, and never reaches the shell's output or history. Leave it

@@ -1,8 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
-import { dirname } from "node:path";
+import { readFileSync, existsSync } from "node:fs";
 import { encrypt, decrypt } from "./store.js";
-import { dataFile } from "./paths.js";
+import { dataFile, writeState } from "./paths.js";
 import type { Webhook } from "./webhooks.js";
 
 /**
@@ -123,8 +122,7 @@ export function load(): void {
 }
 
 function save(): void {
-  mkdirSync(dirname(FILE), { recursive: true });
-  writeFileSync(FILE, JSON.stringify(current, null, 2), { mode: 0o600 });
+  writeState(FILE, JSON.stringify(current, null, 2));
 }
 
 export const get = (): Settings => current;
@@ -146,7 +144,7 @@ export function patch(next: Partial<Settings>): Settings {
 }
 
 /** What the browser may see — never the TOTP secret or the recovery hashes. */
-export function publicView() {
+export function publicView(forAdmin = true) {
   return {
     theme: current.theme,
     mfa: { enabled: current.mfa.enabled, recoveryRemaining: current.mfa.recoveryHashes.length },
@@ -154,10 +152,18 @@ export function publicView() {
       ...current.notify,
       // A Telegram bot token is a credential: anybody holding it can post as
       // that bot. The browser gets to see that a hook exists, not its secret.
-      webhooks: current.notify.webhooks.map((w) => ({
-        ...w,
-        botToken: w.botToken ? "********" : undefined,
-      })),
+      //
+      // Administrators only, all of it. A Discord or generic webhook's address
+      // is its credential — whoever has the URL can post to the channel — and
+      // an ntfy topic is the same thing by another name. A viewer cannot edit
+      // these, so has no use for them.
+      webhooks: forAdmin
+        ? current.notify.webhooks.map((w) => ({
+            ...w,
+            botToken: w.botToken ? "********" : undefined,
+          }))
+        : [],
+      recipients: forAdmin ? current.notify.recipients : [],
     },
     names: current.names,
   };
@@ -272,10 +278,9 @@ export function loadEvents(): void {
 }
 
 function saveEvents(): void {
-  mkdirSync(dirname(EVENTS_FILE), { recursive: true });
   // Kept bounded: this is a notification feed, not an audit log, and an
   // unbounded file would grow forever on a flapping backplane.
-  writeFileSync(EVENTS_FILE, JSON.stringify(events.slice(0, 200), null, 2), { mode: 0o600 });
+  writeState(EVENTS_FILE, JSON.stringify(events.slice(0, 200), null, 2));
 }
 
 export function addEvent(e: Omit<Notice, "id" | "at" | "seen" | "emailed">): Notice {

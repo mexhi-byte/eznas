@@ -6,6 +6,9 @@ import * as accounts from "./accounts.js";
 import { COOKIE, read as readSession, readCookie } from "./auth.js";
 import { commandFor, isAppName, isConsoleMode, isContainerId, type ConsoleMode } from "./app-shell.js";
 import { verifyPinOnUpgrade } from "./pinned.js";
+import { sameOrigin, trustProxy } from "./http.js";
+
+const TRUST_PROXY = trustProxy(process.env.TRUST_PROXY);
 
 /**
  * A shell on the NAS, proxied to the browser.
@@ -33,8 +36,22 @@ export function handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer
    * upgrade request is. A viewer reaching /shell would therefore have passed
    * every check the console makes and arrived at a root prompt.
    */
-  const session = readSession(readCookie(req.headers.cookie, COOKIE));
-  const me = session ? accounts.byId(session.accountId) : undefined;
+  /*
+   * And from this console's own pages. The cookie is SameSite=Lax, which keeps
+   * it off a WebSocket opened by another *site* — but "site" is the hostname
+   * without the port. Every app on the NAS is served from the same host on a
+   * different port, so a page from any of them is same-site: its script could
+   * open this socket, the browser would attach the cookie, and the reply would
+   * be a root shell. The HTTP API refuses writes whose Origin is not its own;
+   * an upgrade is a GET and never passed through that check.
+   */
+  if (!sameOrigin(req.headers, TRUST_PROXY)) {
+    socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+    socket.destroy();
+    return true;
+  }
+
+  const me = accounts.forSession(readSession(readCookie(req.headers.cookie, COOKIE)));
   if (!me) {
     socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
     socket.destroy();
