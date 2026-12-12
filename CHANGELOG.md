@@ -6,7 +6,7 @@ Versions follow [semantic versioning](https://semver.org/), loosely: the
 console is pre-1.0, so a minor bump may still change behaviour you relied on.
 Anything that does is called out under **Changed** or **Upgrading**.
 
-## Unreleased
+## 1.1.0 — 2026-12-12
 
 A security audit of the whole console, and the first thing the roadmap listed
 after it: folders a viewer is confined to. **If you have viewer accounts, or
