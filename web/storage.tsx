@@ -1,7 +1,8 @@
 import { useMemo, useState } from "react";
 import { bytes, del, level, post, useResource, when } from "./api";
 import { Bar, Card, Empty, ErrorBanner, Loading, Pill } from "./components";
-import { DangerConfirm, Field, Input, JobProgress, Modal, Select, Toggle, useSubmit } from "./ui";
+import { DangerConfirm, Field, Input, Modal, Select, Toggle, useSubmit } from "./ui";
+import { forecastLine, useJobs, type PoolForecast } from "./confirm-extras";
 
 /* ------------------------------------------------------------------- pools */
 
@@ -37,13 +38,25 @@ export function StoragePage() {
   const { data, error, loading, reload } = useResource<PoolSummary[]>("/api/pools", 30_000);
   const [creating, setCreating] = useState(false);
   const [exporting, setExporting] = useState<PoolSummary | null>(null);
-  const [jobs, setJobs] = useState<Array<{ id: number; label: string }>>([]);
-
-  const addJob = (id: number, label: string) => setJobs((j) => [...j, { id, label }]);
+  // Slow-moving, so asked for rarely; absent is fine and simply shows nothing.
+  const { data: forecasts } = useResource<PoolForecast[]>("/api/storage/forecast", 600_000);
+  const [cascade, setCascade] = useState(false);
+  const [scrubbing, setScrubbing] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const { add: addJob, tray } = useJobs(() => void reload());
 
   async function scrub(name: string) {
-    const { jobId } = await post<{ jobId: number }>(`/api/pools/${encodeURIComponent(name)}/scrub`);
-    addJob(jobId, `Scrubbing ${name}`);
+    if (scrubbing) return;
+    setScrubbing(name);
+    setActionError(null);
+    try {
+      const { jobId } = await post<{ jobId: number }>(`/api/pools/${encodeURIComponent(name)}/scrub`);
+      addJob(jobId, `Scrubbing ${name}`);
+    } catch (e) {
+      setActionError(`Could not start a scrub of ${name}: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setScrubbing(null);
+    }
   }
 
   return (
@@ -59,6 +72,7 @@ export function StoragePage() {
       </div>
 
       {error && <ErrorBanner>{error}</ErrorBanner>}
+      {actionError && <ErrorBanner>{actionError}</ErrorBanner>}
       {loading && !data && <Loading rows={3} />}
 
       <div className="grid" style={{ gap: 14 }}>
@@ -73,10 +87,22 @@ export function StoragePage() {
                 </div>
                 <div style={{ display: "flex", gap: 7, alignItems: "center" }}>
                   <span className={`pill ${level(pct) || "mute"}`}>{pct.toFixed(0)}% used</span>
-                  <button className="btn" style={{ flex: "none" }} onClick={() => void scrub(pool.name)}>
-                    Scrub
+                  <button
+                    className="btn"
+                    style={{ flex: "none" }}
+                    disabled={scrubbing !== null || pool.scan?.state === "SCANNING"}
+                    onClick={() => void scrub(pool.name)}
+                  >
+                    {scrubbing === pool.name ? "Starting…" : "Scrub"}
                   </button>
-                  <button className="btn danger" style={{ flex: "none" }} onClick={() => setExporting(pool)}>
+                  <button
+                    className="btn danger"
+                    style={{ flex: "none" }}
+                    onClick={() => {
+                      setCascade(false);
+                      setExporting(pool);
+                    }}
+                  >
                     Export
                   </button>
                 </div>
@@ -100,6 +126,12 @@ export function StoragePage() {
                   }
                 />
               </div>
+
+              {forecastLine(forecasts?.find((f) => f.pool === pool.name)) && (
+                <div style={{ color: "var(--muted)", fontSize: 12.5, marginTop: 6 }}>
+                  {forecastLine(forecasts?.find((f) => f.pool === pool.name))}
+                </div>
+              )}
 
               <div style={{ marginTop: 12, borderTop: "1px solid var(--line)", paddingTop: 12 }}>
                 <span className="card-title">Layout</span>
@@ -150,41 +182,45 @@ export function StoragePage() {
             const { jobId } = await del<{ jobId: number }>(`/api/pools/${encodeURIComponent(exporting.name)}`, {
               confirm,
               destroy: false,
+              cascade,
             });
             addJob(jobId, `Exporting ${exporting.name}`);
             await reload();
           }}
           extra={
-            <p className="modal-text" style={{ marginTop: 10 }}>
-              Exporting detaches the pool but leaves the data on the disks, so it can be imported again. It does not
-              erase anything. Shares and apps that depend on it will stop.
-            </p>
+            <>
+              <p className="modal-text" style={{ marginTop: 10 }}>
+                Exporting detaches the pool but leaves the data on the disks, so it can be imported again. It does not
+                erase anything. Shares and apps that depend on it will stop.
+              </p>
+              <Toggle
+                checked={cascade}
+                onChange={setCascade}
+                label="Also remove the shares and scheduled tasks that point at this pool"
+              />
+              <p className="modal-text" style={{ marginTop: 6, fontSize: 12.5 }}>
+                {cascade
+                  ? "They are deleted, and importing the pool again does not bring them back — they would have to be set up again."
+                  : "Left off, they stay configured and start working again when the pool is imported."}
+              </p>
+            </>
           }
         />
       )}
 
-      {!!jobs.length && (
-        <div className="job-tray">
-          {jobs.map((j) => (
-            <JobProgress
-              key={j.id}
-              jobId={j.id}
-              label={j.label}
-              onDone={() => setTimeout(() => setJobs((all) => all.filter((x) => x.id !== j.id)), 6000)}
-            />
-          ))}
-        </div>
-      )}
+      {tray}
     </>
   );
 }
 
 interface UnusedDisk {
   name: string;
-  model: string;
+  model: string | null;
   size: number;
-  serial: string;
-  inUse?: boolean;
+  serial: string | null;
+  type?: string;
+  /** What is on the drive already, in words, or null for a blank one. */
+  previous: string | null;
 }
 
 function CreatePool({
@@ -194,28 +230,50 @@ function CreatePool({
   onClose: () => void;
   onStarted: (jobId: number, label: string) => void;
 }) {
-  const { data: disks, reload } = useResource<UnusedDisk[]>("/api/disks", 0);
+  const {
+    data: layouts,
+    error: listError,
+    loading,
+    reload,
+  } = useResource<{ drives: UnusedDisk[] }>("/api/pools/layouts", 0);
   const [name, setName] = useState("");
+  const [typed, setTyped] = useState("");
   const [layout, setLayout] = useState("MIRROR");
   const [picked, setPicked] = useState<string[]>([]);
+  const [erase, setErase] = useState<string[]>([]);
   const [scanning, setScanning] = useState(false);
+  const [scanError, setScanError] = useState<string | null>(null);
 
-  const free = (disks ?? []).filter((d) => !d.inUse);
+  const free = layouts?.drives ?? [];
+  // Only drives still on the list count: one that vanished in a rescan must
+  // not stay selected behind the form's back.
+  const chosen = picked.filter((n) => free.some((d) => d.name === n));
+  const dirty = free.filter((d) => chosen.includes(d.name) && d.previous);
+  const agreed = dirty.every((d) => erase.includes(d.name));
 
   const { busy, error, submit } = useSubmit(async () => {
-    const { jobId } = await post<{ jobId: number }>("/api/pools", { name, layout, disks: picked });
+    const { jobId } = await post<{ jobId: number }>("/api/pools", {
+      name,
+      layout,
+      disks: chosen,
+      overwrite: erase.filter((n) => chosen.includes(n)),
+      confirm: typed,
+    });
     onStarted(jobId, `Creating ${name}`);
   });
 
   // Minimum members, so the form cannot ask the NAS for something it will refuse.
   const need: Record<string, number> = { STRIPE: 1, MIRROR: 2, RAIDZ1: 3, RAIDZ2: 4, RAIDZ3: 5 };
-  const enough = picked.length >= (need[layout] ?? 1);
+  const enough = chosen.length >= (need[layout] ?? 1);
 
   async function rescan() {
     setScanning(true);
+    setScanError(null);
     try {
       await post("/api/disks/rescan");
       await reload();
+    } catch (e) {
+      setScanError(`The scan did not finish: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setScanning(false);
     }
@@ -224,23 +282,23 @@ function CreatePool({
   return (
     <Modal
       title="Create a pool"
-      subtitle="Only disks not already in use are listed."
-      onClose={onClose}
+      subtitle="Only disks not already in a pool are listed. Building a pool erases every disk in it."
+      onClose={() => !busy && onClose()}
       wide
       footer={
         <>
           <button className="btn" onClick={onClose} disabled={busy}>
             Cancel
           </button>
-          <button className="btn" onClick={() => void rescan()} disabled={scanning}>
+          <button className="btn" onClick={() => void rescan()} disabled={scanning || busy}>
             {scanning ? "Scanning…" : "Scan for disks"}
           </button>
           <button
-            className="btn primary"
-            disabled={busy || !name || !enough}
+            className="btn danger-solid"
+            disabled={busy || !name || !enough || !agreed || typed !== name}
             onClick={() => void submit(undefined as void)}
           >
-            {busy ? "Starting…" : "Create"}
+            {busy ? "Starting…" : `Erase ${chosen.length} disk${chosen.length === 1 ? "" : "s"} and create`}
           </button>
         </>
       }
@@ -262,31 +320,67 @@ function CreatePool({
         </Select>
       </Field>
 
-      <Field label={`Disks (${picked.length} selected)`}>
+      <Field label={`Disks (${chosen.length} selected)`}>
         <div className="grid" style={{ gap: 7 }}>
           {free.map((d) => {
-            const on = picked.includes(d.name);
+            const on = chosen.includes(d.name);
             return (
-              <label key={d.name} className={`disk-pick ${on ? "on" : ""}`}>
-                <input
-                  type="checkbox"
-                  checked={on}
-                  onChange={() => setPicked((p) => (on ? p.filter((x) => x !== d.name) : [...p, d.name]))}
-                />
-                <span className="mono" style={{ minWidth: 46 }}>
-                  {d.name}
-                </span>
-                <span style={{ flex: 1, color: "var(--muted)", fontSize: 12.5 }}>{d.model}</span>
-                <span className="num" style={{ fontSize: 12.5 }}>
-                  {bytes(d.size)}
-                </span>
-              </label>
+              <div key={d.name}>
+                <label className={`disk-pick ${on ? "on" : ""}`}>
+                  <input
+                    type="checkbox"
+                    checked={on}
+                    onChange={() => setPicked((p) => (on ? p.filter((x) => x !== d.name) : [...p, d.name]))}
+                  />
+                  <span className="mono" style={{ minWidth: 46 }}>
+                    {d.name}
+                  </span>
+                  <span style={{ flex: 1, color: "var(--muted)", fontSize: 12.5 }}>
+                    {d.model ?? "Unknown model"}
+                    {d.serial ? ` · ${d.serial}` : ""}
+                  </span>
+                  <span className="num" style={{ fontSize: 12.5 }}>
+                    {bytes(d.size)}
+                  </span>
+                </label>
+                {d.previous && (
+                  <label
+                    className="toggle"
+                    style={{ margin: "4px 0 2px 26px", color: "var(--bad)", fontSize: 12.5, opacity: on ? 1 : 0.75 }}
+                  >
+                    {on && (
+                      <input
+                        type="checkbox"
+                        checked={erase.includes(d.name)}
+                        onChange={(e) =>
+                          setErase((all) => (e.target.checked ? [...all, d.name] : all.filter((x) => x !== d.name)))
+                        }
+                      />
+                    )}
+                    <span>
+                      Not empty. {d.previous}
+                      {on ? " Tick to confirm it may be erased." : ""}
+                    </span>
+                  </label>
+                )}
+              </div>
             );
           })}
-          {!free.length && <Empty>Every disk is already in a pool. Use “Scan for disks” after adding one.</Empty>}
+          {loading && !layouts && <Loading rows={2} />}
+          {layouts && !free.length && (
+            <Empty>Every disk is already in a pool. Use “Scan for disks” after adding one.</Empty>
+          )}
         </div>
       </Field>
 
+      {!!name && enough && (
+        <Field label={`Type ${name} again to confirm`} hint="Everything on the selected disks is erased.">
+          <Input value={typed} onChange={(e) => setTyped(e.target.value)} placeholder={name} autoComplete="off" />
+        </Field>
+      )}
+
+      {listError && <ErrorBanner>{listError}</ErrorBanner>}
+      {scanError && <ErrorBanner>{scanError}</ErrorBanner>}
       {error && <ErrorBanner>{error}</ErrorBanner>}
     </Modal>
   );
@@ -318,6 +412,16 @@ interface Dataset {
   mountpoint: string;
 }
 
+/** Order two dataset names as a tree walk would: parent, then its children, then its next sibling. */
+export function byPath(a: string, b: string): number {
+  const x = a.split("/");
+  const y = b.split("/");
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1;
+  }
+  return x.length - y.length;
+}
+
 export function DatasetsPage() {
   const { data, error, loading, reload } = useResource<Dataset[]>("/api/datasets", 60_000);
   const [filter, setFilter] = useState("");
@@ -328,9 +432,11 @@ export function DatasetsPage() {
     const all = data ?? [];
     const needle = filter.trim().toLowerCase();
     const matching = needle ? all.filter((d) => d.name.toLowerCase().includes(needle)) : all;
-    // Sorted by name so children sit under their parent, which is what makes
-    // the indentation readable as a tree.
-    return [...matching].sort((a, b) => a.name.localeCompare(b.name));
+    // Sorted a path segment at a time, so children sit under their own
+    // parent. Comparing whole names put "tank/media-old" and "tank/media.bak"
+    // between "tank/media" and "tank/media/tv" — and the indentation then
+    // showed tv as a child of media.bak.
+    return [...matching].sort((a, b) => byPath(a.name, b.name));
   }, [data, filter]);
 
   return (

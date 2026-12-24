@@ -65,6 +65,8 @@ let active = conns.slice(0, 1);
 const nases: Record<string, FakeNas> = { a: fakeNas(), b: fakeNas() };
 
 vi.mock("../server/store.js", () => ({
+  locked: () => false,
+  keyExpiryNotices: () => [],
   all: () => active,
   get: () => active[0],
   clientFor: (c: { id: string }) => nases[c.id],

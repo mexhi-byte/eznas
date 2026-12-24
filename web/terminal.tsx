@@ -3,7 +3,13 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { getConnection } from "./api";
 
+/** A new session is a new component: the key changes and everything below starts over. */
 export function TerminalPage() {
+  const [session, setSession] = useState(0);
+  return <TerminalSession key={session} reconnect={() => setSession((n) => n + 1)} />;
+}
+
+function TerminalSession({ reconnect }: { reconnect: () => void }) {
   const host = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<"connecting" | "open" | "closed">("connecting");
 
@@ -33,6 +39,10 @@ export function TerminalPage() {
 
     ws.onopen = () => {
       setStatus("open");
+      // Its size, said once at the start. xterm only reports a change, so a
+      // window that was never resized left the shell at 80×24 and anything
+      // full-screen — top, an editor — drew into a corner of the page.
+      ws.send(JSON.stringify({ resize: { cols: term.cols, rows: term.rows } }));
       term.focus();
     };
     ws.onmessage = (ev) => term.write(ev.data);
@@ -64,10 +74,17 @@ export function TerminalPage() {
           <h1>Terminal</h1>
           <div className="page-sub">A shell on the NAS itself. Everything here runs as the API user.</div>
         </div>
-        <span className={`pill ${status === "open" ? "ok" : status === "connecting" ? "warn" : "mute"}`}>
-          <i className={`dot ${status === "open" ? "live" : ""}`} />
-          {status}
-        </span>
+        <div className="row" style={{ gap: 8, alignItems: "center" }}>
+          {status === "closed" && (
+            <button className="btn" onClick={reconnect}>
+              Reconnect
+            </button>
+          )}
+          <span className={`pill ${status === "open" ? "ok" : status === "connecting" ? "warn" : "mute"}`}>
+            <i className={`dot ${status === "open" ? "live" : ""}`} />
+            {status}
+          </span>
+        </div>
       </div>
 
       <div className="term-wrap" style={{ height: "calc(100vh - 190px)", minHeight: 380 }}>

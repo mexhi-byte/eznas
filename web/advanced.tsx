@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { post, useResource, when } from "./api";
 import { Card, Empty, ErrorBanner, Loading, Pill } from "./components";
+import { AskFirst } from "./c2-extras";
+import { useIsAdmin } from "./role";
 
 /* ------------------------------------------------------------------ alerts */
 
@@ -15,12 +17,19 @@ interface Alert {
 export function AlertsPage() {
   const { data, error, loading, reload } = useResource<Alert[]>("/api/alerts", 30_000);
   const [busy, setBusy] = useState<string | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  const admin = useIsAdmin();
 
   async function dismiss(uuid: string) {
+    if (busy) return;
     setBusy(uuid);
+    setFailed(null);
     try {
       await post(`/api/alerts/${encodeURIComponent(uuid)}/dismiss`);
       await reload();
+    } catch (e) {
+      // It used to fail in silence: the button came back and so did the alert.
+      setFailed(`That alert could not be dismissed: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setBusy(null);
     }
@@ -39,6 +48,7 @@ export function AlertsPage() {
       </div>
 
       {error && <ErrorBanner>{error}</ErrorBanner>}
+      {failed && <ErrorBanner>{failed}</ErrorBanner>}
 
       <Card>
         {loading && !data ? (
@@ -61,14 +71,16 @@ export function AlertsPage() {
                   <div style={{ fontSize: 13.5 }}>{a.text}</div>
                   <div className="stat-foot">{when(a.at)}</div>
                 </div>
-                <button
-                  className="btn"
-                  style={{ flex: "none", padding: "5px 12px" }}
-                  disabled={busy === a.uuid}
-                  onClick={() => void dismiss(a.uuid)}
-                >
-                  {busy === a.uuid ? "…" : "Dismiss"}
-                </button>
+                {admin && (
+                  <button
+                    className="btn"
+                    style={{ flex: "none", padding: "5px 12px" }}
+                    disabled={busy !== null}
+                    onClick={() => void dismiss(a.uuid)}
+                  >
+                    {busy === a.uuid ? "Dismissing…" : "Dismiss"}
+                  </button>
+                )}
               </div>
             ))}
           </div>
@@ -92,17 +104,21 @@ export function ServicesPage() {
   const { data, error, loading, reload } = useResource<Service[]>("/api/services", 20_000);
   const [busy, setBusy] = useState<string | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
+  const [stopping, setStopping] = useState<Service | null>(null);
+  const admin = useIsAdmin();
 
   async function act(name: string, action: "start" | "stop" | "restart") {
+    if (busy) return;
     setBusy(name);
     setFailed(null);
     try {
       await post(`/api/services/${encodeURIComponent(name)}/${action}`);
-      setTimeout(() => void reload(), 1200);
+      await reload();
     } catch (e) {
-      setFailed(e instanceof Error ? e.message : String(e));
+      setFailed(`${name} did not ${action}: ${e instanceof Error ? e.message : String(e)}`);
+      throw e;
     } finally {
-      setTimeout(() => setBusy(null), 1200);
+      setBusy(null);
     }
   }
 
@@ -151,12 +167,12 @@ export function ServicesPage() {
                       </td>
                       <td style={{ color: s.enable ? "var(--muted)" : "var(--faint)" }}>{s.enable ? "yes" : "no"}</td>
                       <td>
-                        <div style={{ display: "flex", gap: 6, justifyContent: "flex-end" }}>
+                        <div style={{ display: admin ? "flex" : "none", gap: 6, justifyContent: "flex-end" }}>
                           <button
                             className="btn"
                             style={{ flex: "none" }}
                             disabled={busy === s.service || running}
-                            onClick={() => void act(s.service, "start")}
+                            onClick={() => void act(s.service, "start").catch(() => undefined)}
                           >
                             Start
                           </button>
@@ -164,7 +180,7 @@ export function ServicesPage() {
                             className="btn"
                             style={{ flex: "none" }}
                             disabled={busy === s.service || !running}
-                            onClick={() => void act(s.service, "restart")}
+                            onClick={() => void act(s.service, "restart").catch(() => undefined)}
                           >
                             Restart
                           </button>
@@ -172,7 +188,7 @@ export function ServicesPage() {
                             className="btn danger"
                             style={{ flex: "none" }}
                             disabled={busy === s.service || !running}
-                            onClick={() => void act(s.service, "stop")}
+                            onClick={() => setStopping(s)}
                           >
                             Stop
                           </button>
@@ -186,6 +202,33 @@ export function ServicesPage() {
           </div>
         )}
       </Card>
+
+      {stopping && (
+        <AskFirst
+          title={`Stop ${stopping.service}`}
+          subtitle="Whatever is using it is cut off at once."
+          verb="Stop it"
+          danger
+          onCancel={() => setStopping(null)}
+          onConfirm={() => act(stopping.service, "stop")}
+        >
+          <p className="modal-text">
+            {WHAT_STOPS[stopping.service] ?? "Anything connected through this service loses its connection."}
+          </p>
+        </AskFirst>
+      )}
     </>
   );
 }
+
+/** What going without each service means, in terms of who notices. */
+const WHAT_STOPS: Record<string, string> = {
+  cifs: "Every Windows and Mac share disappears from the network, and open files on them stop saving.",
+  nfs: "Every NFS export stops answering. Machines that have one mounted will hang on it rather than be told.",
+  ssh: "Nobody can sign in over SSH. If you are relying on SSH to reach this NAS, you will be locked out of that.",
+  iscsitarget: "Every iSCSI disk is pulled from the machines using it, as if the cable had been cut.",
+  ups: "The NAS stops watching the UPS and will not shut down cleanly when the power goes.",
+  smartd: "Drives are no longer checked for early signs of failure.",
+  ftp: "FTP connections are dropped and new ones refused.",
+  snmp: "Monitoring that reads this NAS over SNMP goes blind.",
+};

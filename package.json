@@ -1,16 +1,16 @@
 {
   "name": "eznas",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "EzNAS — a beautifully simplified, open-source web UI for TrueNAS. Built for homelabs, powered by WebSockets.",
   "main": "index.js",
   "scripts": {
     "dev:web": "vite",
-    "dev:server": "node --watch --experimental-strip-types server/index.ts",
+    "dev:server": "node --watch --env-file-if-exists=.env --experimental-transform-types --import ./scripts/ts-resolve.mjs server/index.ts",
     "build": "vite build && tsc -p tsconfig.server.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "start": "node dist/server/index.js",
+    "start": "node --env-file-if-exists=.env dist/server/index.js",
     "lint": "oxlint",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
@@ -49,7 +49,7 @@
     "vitest": "^5.1.2"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.15"
   },
   "repository": {
     "type": "git",

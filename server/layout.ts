@@ -46,6 +46,7 @@ export function recommendLayouts(drives: Drive[]): LayoutOption[] {
   if (!n) return [];
   const smallest = Math.min(...drives.map((d) => d.size));
   const wasted = drives.reduce((s, d) => s + (d.size - smallest), 0);
+  const total = drives.reduce((s, d) => s + d.size, 0);
   const mixed =
     wasted > 0 ? ` Drives are used at the size of the smallest, so ${fmt(wasted)} across them goes unused.` : "";
   const pick: Layout = n === 1 ? "STRIPE" : n <= 3 ? "MIRROR" : "RAIDZ2";
@@ -54,7 +55,9 @@ export function recommendLayouts(drives: Drive[]): LayoutOption[] {
   for (const layout of Object.keys(MIN) as Layout[]) {
     if (n < MIN[layout]) continue;
     const parity = layout === "RAIDZ1" ? 1 : layout === "RAIDZ2" ? 2 : layout === "RAIDZ3" ? 3 : 0;
-    const usable = layout === "MIRROR" ? smallest : layout === "STRIPE" ? smallest * n : smallest * (n - parity);
+    // A stripe uses every byte of every drive; only the redundant layouts are
+    // held to the size of the smallest member.
+    const usable = layout === "MIRROR" ? smallest : layout === "STRIPE" ? total : smallest * (n - parity);
     const survives = layout === "MIRROR" ? n - 1 : parity;
     const summary =
       layout === "STRIPE"
@@ -74,9 +77,23 @@ export function recommendLayouts(drives: Drive[]): LayoutOption[] {
     else if (layout === "RAIDZ1") note = "One parity drive. Fine for small drives; risky above about 4 TB each.";
     else if (layout === "RAIDZ3")
       note = "Three parity drives. For pools of ten or more, or drives that are hard to replace quickly.";
-    else if (layout === "MIRROR") note = `Half the space of RAIDZ2 with ${n} drives, but the fastest rebuilds.`;
-    else if (layout === "RAIDZ2") note = "Two parity drives. The usual choice from four drives up.";
-    options.push({ layout, usable, survives, summary: summary + mixed, note, recommended: layout === pick });
+    else if (layout === "MIRROR") {
+      // An n-way mirror holds one drive's worth; RAIDZ2 holds n - 2. That is
+      // "half" only with four drives, so say the real figure.
+      const z2 = smallest * (n - 2);
+      note =
+        z2 > smallest
+          ? `${fmt(smallest)} where RAIDZ2 with these ${n} drives gives ${fmt(z2)}, but the fastest rebuilds.`
+          : "The fastest rebuilds after a failure.";
+    } else if (layout === "RAIDZ2") note = "Two parity drives. The usual choice from four drives up.";
+    options.push({
+      layout,
+      usable,
+      survives,
+      summary: summary + (layout === "STRIPE" ? "" : mixed),
+      note,
+      recommended: layout === pick,
+    });
   }
   return options;
 }

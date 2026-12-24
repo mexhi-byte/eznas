@@ -2,6 +2,8 @@ import { useState } from "react";
 import { del, post, useResource, when } from "./api";
 import { Card, Empty, ErrorBanner, Loading, Pill } from "./components";
 import { DangerConfirm, Field, Input, JobProgress, Modal, Select, Toggle, useSubmit } from "./ui";
+import { useIsAdmin } from "./role";
+import { TypedConfirm } from "./c2-extras";
 
 /**
  * Is the data safe, and what makes it so.
@@ -21,7 +23,14 @@ interface Schedule {
 }
 export interface Safety {
   pools: Array<{ name: string; healthy: boolean; lastScrub: number | null; scrubErrors: number }>;
-  scrubs: Array<{ id: number; pool: string; schedule: Schedule; enabled: boolean; description: string }>;
+  scrubs: Array<{
+    id: number;
+    pool: string;
+    schedule: Schedule;
+    enabled: boolean;
+    description: string;
+    confirmName: string;
+  }>;
   smartTests: Array<{
     id: number;
     type: string;
@@ -29,12 +38,15 @@ export interface Safety {
     disks: number;
     schedule: Schedule;
     description: string;
+    confirmName: string;
   }>;
   cloud: Array<{
     id: number;
     description: string;
     path: string;
-    direction: string;
+    direction: "PUSH" | "PULL";
+    transferMode: string;
+    confirmName: string;
     provider: string;
     credential: string;
     bucket: string | null;
@@ -55,6 +67,7 @@ export interface Safety {
     enabled: boolean;
     state: string | null;
     lastAt: number | null;
+    confirmName: string;
   }>;
   snapshotTasks: number;
   encrypted: Array<{ id: string; name: string; locked: boolean; keyFormat: string | null }>;
@@ -66,21 +79,75 @@ export interface Safety {
   };
 }
 
-/** "every day at 01:00", "monthly on the 1st at 03:00", "Sundays at 02:00". */
+const DAYS = ["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays"];
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const plain = (v: string | undefined): v is string => v !== undefined && /^\d+$/.test(v);
+const any = (v: string | undefined) => v === undefined || v === "*";
+const list = (v: string | undefined) => v !== undefined && /^\d+(,\d+)*$/.test(v);
+
+/**
+ * "every day at 01:00", "monthly on day 1 at 03:00", "Sundays at 02:00".
+ *
+ * Only the shapes this console creates, and their near neighbours, are put
+ * into words. Anything else — a range, a step in the wrong field, a month
+ * restriction with a weekday — is shown as the five fields TrueNAS holds,
+ * because a sentence that is nearly right about when a backup runs is worse
+ * than none.
+ */
 export function describeSchedule(s: Schedule | undefined): string {
   if (!s) return "";
-  const hh = (s.hour ?? "*").padStart(2, "0");
-  const mm = (s.minute ?? "0").padStart(2, "0");
-  const at = s.hour && s.hour !== "*" ? ` at ${hh}:${mm}` : "";
-  if (s.dom && s.dom !== "*") return `monthly on day ${s.dom}${at}`;
-  if (s.dow && s.dow !== "*") {
-    const days = ["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays"];
-    return `${s.dow
-      .split(",")
-      .map((d) => days[Number(d)] ?? d)
-      .join(", ")}${at}`;
+  const raw = `cron ${s.minute ?? "0"} ${s.hour ?? "*"} ${s.dom ?? "*"} ${s.month ?? "*"} ${s.dow ?? "*"}`;
+  const minute = s.minute ?? "0";
+  if (!plain(minute)) return raw;
+  const mm = minute.padStart(2, "0");
+
+  let at: string;
+  const step = /^\*\/(\d+)$/.exec(s.hour ?? "*");
+  if (plain(s.hour)) at = `at ${s.hour.padStart(2, "0")}:${mm}`;
+  else if (any(s.hour)) at = `every hour at :${mm}`;
+  else if (step) at = `every ${step[1]} hours at :${mm}`;
+  else return raw;
+  const hourly = !plain(s.hour);
+
+  let months = "";
+  if (!any(s.month)) {
+    if (!list(s.month)) return raw;
+    const names = s.month!.split(",").map((m) => MONTHS[Number(m) - 1]);
+    if (names.some((n) => !n)) return raw;
+    months = ` in ${names.join(", ")}`;
   }
-  return `every day${at}`;
+
+  const hasDom = !any(s.dom);
+  const hasDow = !any(s.dow);
+  // Both set means "either", in cron. Nobody reads it that way.
+  if (hasDom && hasDow) return raw;
+  if (hasDom) {
+    if (!list(s.dom)) return raw;
+    const days = s.dom!.split(",");
+    return `${months ? "" : "monthly "}on day${days.length > 1 ? "s" : ""} ${days.join(", ")}${months} ${at}`;
+  }
+  if (hasDow) {
+    if (!list(s.dow)) return raw;
+    // 7 is Sunday as well as 0.
+    const days = s.dow!.split(",").map((d) => DAYS[Number(d) % 7]);
+    if (s.dow!.split(",").some((d) => Number(d) > 7)) return raw;
+    return `${days.join(", ")}${months} ${at}`;
+  }
+  return `${hourly ? "" : "every day "}${at}${months}`.trim();
+}
+
+/** What a cloud task does, in the words that matter: which way, and whether it deletes. */
+export function describeCloud(c: { direction: string; transferMode: string }): { label: string; risky: boolean } {
+  const pull = c.direction === "PULL";
+  const mode = c.transferMode;
+  if (!pull && mode === "COPY") return { label: "backup (copies up, deletes nothing)", risky: false };
+  if (!pull && mode === "SYNC")
+    return { label: "mirror up — deletes from the bucket what was deleted here", risky: true };
+  if (!pull && mode === "MOVE") return { label: "move up — deletes the files here once uploaded", risky: true };
+  if (pull && mode === "COPY") return { label: "download — overwrites files here with the bucket's", risky: true };
+  if (pull && mode === "SYNC")
+    return { label: "mirror down — overwrites files here and deletes what the bucket lacks", risky: true };
+  return { label: `${pull ? "download" : "upload"}, ${mode.toLowerCase()}`, risky: true };
 }
 
 export function SafetyPage() {
@@ -92,23 +159,25 @@ export function SafetyPage() {
   const [locking, setLocking] = useState<Safety["encrypted"][number] | null>(null);
   const [unlocking, setUnlocking] = useState<Safety["encrypted"][number] | null>(null);
   const [exported, setExported] = useState<string | null>(null);
+  const [exporting, setExporting] = useState<Safety["encrypted"][number] | null>(null);
+  const [removing, setRemoving] = useState<{ url: string; what: string; name: string } | null>(null);
+  const [running, setRunning] = useState<Safety["cloud"][number] | null>(null);
+  const [newCredential, setNewCredential] = useState<number | null>(null);
+  const [starting, setStarting] = useState<string | null>(null);
+  const admin = useIsAdmin();
 
-  const run = async (label: string, url: string) => {
+  const run = async (label: string, url: string, body?: unknown) => {
+    if (starting) return;
     setFailed(null);
+    setStarting(url);
     try {
-      const { jobId } = await post<{ jobId: number }>(url);
+      const { jobId } = await post<{ jobId: number }>(url, body);
       setJobs((j) => [...j, { id: jobId, label }]);
     } catch (e) {
       setFailed(e instanceof Error ? e.message : String(e));
-    }
-  };
-  const remove = async (url: string) => {
-    setFailed(null);
-    try {
-      await del(url);
-      await reload();
-    } catch (e) {
-      setFailed(e instanceof Error ? e.message : String(e));
+      throw e;
+    } finally {
+      setStarting(null);
     }
   };
   const folders = (datasets ?? []).filter((d) => d.type === "FILESYSTEM").map((d) => d.name);
@@ -132,9 +201,11 @@ export function SafetyPage() {
           <Card
             title="Scrubs"
             action={
-              <button className="btn small" onClick={() => setAdding("scrub")}>
-                Schedule one
-              </button>
+              admin && (
+                <button className="btn small" onClick={() => setAdding("scrub")}>
+                  Schedule one
+                </button>
+              )
             }
           >
             <p className="modal-text" style={{ marginTop: 0 }}>
@@ -160,9 +231,20 @@ export function SafetyPage() {
                 <span className="stat-foot">
                   {s.pool}: {describeSchedule(s.schedule)}
                 </span>
-                <button className="btn small danger" onClick={() => void remove(`/api/safety/scrubs/${s.id}`)}>
-                  Remove
-                </button>
+                {admin && (
+                  <button
+                    className="btn small danger"
+                    onClick={() =>
+                      setRemoving({
+                        url: `/api/safety/scrubs/${s.id}`,
+                        what: "the scrub schedule of",
+                        name: s.confirmName,
+                      })
+                    }
+                  >
+                    Remove
+                  </button>
+                )}
               </div>
             ))}
           </Card>
@@ -170,9 +252,11 @@ export function SafetyPage() {
           <Card
             title="Drive self-tests"
             action={
-              <button className="btn small" onClick={() => setAdding("smart")}>
-                Schedule one
-              </button>
+              admin && (
+                <button className="btn small" onClick={() => setAdding("smart")}>
+                  Schedule one
+                </button>
+              )
             }
           >
             <p className="modal-text" style={{ marginTop: 0 }}>
@@ -188,9 +272,20 @@ export function SafetyPage() {
                       {t.allDisks ? "every drive" : `${t.disks} drives`} · {describeSchedule(t.schedule)}
                     </span>
                   </span>
-                  <button className="btn small danger" onClick={() => void remove(`/api/safety/smart-tests/${t.id}`)}>
-                    Remove
-                  </button>
+                  {admin && (
+                    <button
+                      className="btn small danger"
+                      onClick={() =>
+                        setRemoving({
+                          url: `/api/safety/smart-tests/${t.id}`,
+                          what: "the self-test schedule",
+                          name: t.confirmName,
+                        })
+                      }
+                    >
+                      Remove
+                    </button>
+                  )}
                 </div>
               ))
             ) : (
@@ -201,49 +296,80 @@ export function SafetyPage() {
           <Card
             title="Copies off the NAS"
             action={
-              <button className="btn small" onClick={() => setAdding(data.credentials.length ? "cloud" : "credential")}>
-                Add a backup
-              </button>
+              admin && (
+                <button
+                  className="btn small"
+                  onClick={() => setAdding(data.credentials.length ? "cloud" : "credential")}
+                >
+                  Add a backup
+                </button>
+              )
             }
           >
             <p className="modal-text" style={{ marginTop: 0 }}>
-              A copy in a bucket somewhere else is what survives a fire, a flood or a stolen box. Copies never delete
-              from the bucket what was deleted here.
+              A copy in a bucket somewhere else is what survives a fire, a flood or a stolen box. A backup made here
+              only copies up: it never deletes from the bucket what was deleted here. Tasks made in TrueNAS can do more
+              than that, and each one below says what it does.
             </p>
             {data.cloud.length ? (
-              data.cloud.map((c) => (
-                <div key={c.id} className="kv-row">
-                  <span>
-                    <strong>{c.description}</strong>{" "}
-                    <span className="stat-foot">
-                      {c.path} → {c.provider} {c.bucket ?? ""}
-                      {c.folder ? `/${c.folder}` : ""} · {describeSchedule(c.schedule)}
-                      {c.lastAt ? ` · last ${when(c.lastAt)}` : ""}
-                      {c.state ? ` · ${c.state.toLowerCase()}` : ""}
+              data.cloud.map((c) => {
+                const kind = describeCloud(c);
+                return (
+                  <div key={c.id} className="kv-row">
+                    <span>
+                      <strong>{c.description}</strong>{" "}
+                      <span className="stat-foot">
+                        {c.path} {c.direction === "PULL" ? "←" : "→"} {c.provider} {c.bucket ?? ""}
+                        {c.folder ? `/${c.folder}` : ""} · {kind.risky ? <strong>{kind.label}</strong> : kind.label} ·{" "}
+                        {describeSchedule(c.schedule)}
+                        {c.enabled ? "" : " · paused"}
+                        {c.lastAt ? ` · last ${when(c.lastAt)}` : ""}
+                        {c.state ? ` · ${c.state.toLowerCase()}` : ""}
+                      </span>
                     </span>
-                  </span>
-                  <span style={{ display: "flex", gap: 6 }}>
-                    <button
-                      className="btn small"
-                      onClick={() => void run(`Backing up ${c.description}`, `/api/safety/cloud/${c.id}/run`)}
-                    >
-                      Run now
-                    </button>
-                    <button className="btn small danger" onClick={() => void remove(`/api/safety/cloud/${c.id}`)}>
-                      Remove
-                    </button>
-                  </span>
-                </div>
-              ))
+                    {admin && (
+                      <span style={{ display: "flex", gap: 6 }}>
+                        <button
+                          className="btn small"
+                          disabled={starting !== null}
+                          onClick={() =>
+                            kind.risky
+                              ? setRunning(c)
+                              : void run(`Backing up ${c.description}`, `/api/safety/cloud/${c.id}/run`).catch(
+                                  () => undefined,
+                                )
+                          }
+                        >
+                          {starting === `/api/safety/cloud/${c.id}/run` ? "Starting…" : "Run now"}
+                        </button>
+                        <button
+                          className="btn small danger"
+                          onClick={() =>
+                            setRemoving({
+                              url: `/api/safety/cloud/${c.id}`,
+                              what: "the cloud task",
+                              name: c.confirmName,
+                            })
+                          }
+                        >
+                          Remove
+                        </button>
+                      </span>
+                    )}
+                  </div>
+                );
+              })
             ) : (
               <Empty>Nothing is copied off this NAS yet.</Empty>
             )}
             {!!data.credentials.length && (
               <div className="stat-foot" style={{ marginTop: 8 }}>
                 Accounts: {data.credentials.map((c) => `${c.name} (${c.provider})`).join(", ")}.{" "}
-                <button className="link-btn inline" onClick={() => setAdding("credential")}>
-                  Add another
-                </button>
+                {admin && (
+                  <button className="link-btn inline" onClick={() => setAdding("credential")}>
+                    Add another
+                  </button>
+                )}
               </div>
             )}
           </Card>
@@ -251,9 +377,11 @@ export function SafetyPage() {
           <Card
             title="Copies to a second pool"
             action={
-              <button className="btn small" onClick={() => setAdding("replication")}>
-                Add a copy
-              </button>
+              admin && (
+                <button className="btn small" onClick={() => setAdding("replication")}>
+                  Add a copy
+                </button>
+              )
             }
           >
             <p className="modal-text" style={{ marginTop: 0 }}>
@@ -274,17 +402,31 @@ export function SafetyPage() {
                       {r.state ? ` · ${r.state.toLowerCase()}` : ""}
                     </span>
                   </span>
-                  <span style={{ display: "flex", gap: 6 }}>
-                    <button
-                      className="btn small"
-                      onClick={() => void run(`Running ${r.name}`, `/api/safety/replication/${r.id}/run`)}
-                    >
-                      Run now
-                    </button>
-                    <button className="btn small danger" onClick={() => void remove(`/api/safety/replication/${r.id}`)}>
-                      Remove
-                    </button>
-                  </span>
+                  {admin && (
+                    <span style={{ display: "flex", gap: 6 }}>
+                      <button
+                        className="btn small"
+                        disabled={starting !== null}
+                        onClick={() =>
+                          void run(`Running ${r.name}`, `/api/safety/replication/${r.id}/run`).catch(() => undefined)
+                        }
+                      >
+                        {starting === `/api/safety/replication/${r.id}/run` ? "Starting…" : "Run now"}
+                      </button>
+                      <button
+                        className="btn small danger"
+                        onClick={() =>
+                          setRemoving({
+                            url: `/api/safety/replication/${r.id}`,
+                            what: "the copy schedule",
+                            name: r.confirmName,
+                          })
+                        }
+                      >
+                        Remove
+                      </button>
+                    </span>
+                  )}
                 </div>
               ))
             ) : (
@@ -305,14 +447,22 @@ export function SafetyPage() {
                   </span>
                   <span style={{ display: "flex", gap: 6 }}>
                     <Pill state={d.locked ? "OFFLINE" : "ONLINE"}>{d.locked ? "locked" : "unlocked"}</Pill>
-                    {d.locked ? (
+                    {admin && d.locked && (
                       <button className="btn small" onClick={() => setUnlocking(d)}>
                         Unlock
                       </button>
-                    ) : (
-                      <button className="btn small" onClick={() => setLocking(d)}>
-                        Lock
-                      </button>
+                    )}
+                    {admin && !d.locked && (
+                      <>
+                        {d.keyFormat !== "PASSPHRASE" && (
+                          <button className="btn small" onClick={() => setExporting(d)}>
+                            Export key
+                          </button>
+                        )}
+                        <button className="btn small" onClick={() => setLocking(d)}>
+                          Lock
+                        </button>
+                      </>
                     )}
                   </span>
                 </div>
@@ -322,7 +472,10 @@ export function SafetyPage() {
             )}
             {exported && (
               <div className="job done" style={{ marginTop: 10 }}>
-                Key: <span className="mono">{exported}</span>. Copy it now; it is not shown again.
+                Key: <span className="mono">{exported}</span>. Copy it now; it is not shown again.{" "}
+                <button className="link-btn inline" onClick={() => setExported(null)}>
+                  Hide
+                </button>
               </div>
             )}
           </Card>
@@ -374,15 +527,18 @@ export function SafetyPage() {
       {adding === "credential" && (
         <CredentialForm
           onClose={() => setAdding(null)}
-          onSaved={() => {
-            setAdding("cloud");
-            void reload();
+          onSaved={(id) => {
+            setNewCredential(id);
+            // The list must hold the new account before the next form opens,
+            // or its picker has nothing to pick.
+            void reload().finally(() => setAdding("cloud"));
           }}
         />
       )}
       {adding === "cloud" && data && (
         <CloudForm
           credentials={data.credentials}
+          preferred={newCredential}
           folders={folders}
           onClose={() => setAdding(null)}
           onSaved={() => {
@@ -428,8 +584,50 @@ export function SafetyPage() {
             setUnlocking(null);
             void reload();
           }}
-          onKey={setExported}
         />
+      )}
+      {exporting && (
+        <TypedConfirm
+          title={`Show the key of ${exporting.name}`}
+          subtitle="Anyone who sees it can read this folder from the bare drives."
+          name={exporting.id}
+          verb="Show the key"
+          onCancel={() => setExporting(null)}
+          onConfirm={async (confirm) => {
+            const r = await post<{ key: string }>("/api/datasets/export-key", { id: exporting.id, confirm });
+            setExported(String(r.key));
+          }}
+        />
+      )}
+      {removing && (
+        <TypedConfirm
+          title={`Remove ${removing.what} ${removing.name}`}
+          subtitle="The schedule is removed. What it already copied or checked stays where it is."
+          name={removing.name}
+          verb="Remove"
+          onCancel={() => setRemoving(null)}
+          onConfirm={async (confirm) => {
+            await del(removing.url, { confirm });
+            await reload();
+          }}
+        />
+      )}
+      {running && (
+        <TypedConfirm
+          title={`Run ${running.description}`}
+          subtitle={`This is not a plain backup: ${describeCloud(running).label}.`}
+          name={running.confirmName}
+          verb="Run it"
+          onCancel={() => setRunning(null)}
+          onConfirm={async (confirm) => {
+            await run(`Running ${running.description}`, `/api/safety/cloud/${running.id}/run`, { confirm });
+          }}
+        >
+          <p className="modal-text">
+            It works on <span className="mono">{running.path}</span>. Take a snapshot of that folder first if you are
+            not certain.
+          </p>
+        </TypedConfirm>
       )}
     </>
   );
@@ -506,15 +704,20 @@ function SmartForm({ onClose, onSaved }: { onClose: () => void; onSaved: () => v
   );
 }
 
-function CredentialForm({ onClose, onSaved }: { onClose: () => void; onSaved: () => void }) {
+function CredentialForm({ onClose, onSaved }: { onClose: () => void; onSaved: (id: number | null) => void }) {
   const [provider, setProvider] = useState<"B2" | "S3">("B2");
   const [name, setName] = useState("");
   const [a, setA] = useState("");
   const [b, setB] = useState("");
   const { busy, error, submit } = useSubmit(async () => {
     const attributes = provider === "B2" ? { account: a, key: b } : { access_key_id: a, secret_access_key: b };
-    await post("/api/safety/cloud/credentials", { name: name || provider, provider, attributes });
-    onSaved();
+    const made = await post<{ id: unknown }>("/api/safety/cloud/credentials", {
+      name: name || provider,
+      provider,
+      attributes,
+    });
+    const id = typeof made.id === "number" ? made.id : Number((made.id as { id?: number } | null)?.id);
+    onSaved(Number.isFinite(id) && id > 0 ? id : null);
   });
   return (
     <Modal
@@ -558,16 +761,22 @@ function CredentialForm({ onClose, onSaved }: { onClose: () => void; onSaved: ()
 
 function CloudForm({
   credentials,
+  preferred,
   folders,
   onClose,
   onSaved,
 }: {
   credentials: Safety["credentials"];
+  preferred?: number | null;
   folders: string[];
   onClose: () => void;
   onSaved: () => void;
 }) {
-  const [credential, setCredential] = useState(credentials[0]?.id ?? 0);
+  const [picked, setPicked] = useState(0);
+  // Derived, not stored: the list of accounts can arrive after the form does,
+  // and a stored 0 would leave the button dead with an account on screen.
+  const credential =
+    picked || (preferred && credentials.some((c) => c.id === preferred) ? preferred : 0) || credentials[0]?.id || 0;
   const [folder, setFolder] = useState(folders[0] ?? "");
   const [bucket, setBucket] = useState("");
   const [prefix, setPrefix] = useState("");
@@ -611,7 +820,7 @@ function CloudForm({
         </Select>
       </Field>
       <Field label="Account">
-        <Select value={credential} onChange={(e) => setCredential(Number(e.target.value))}>
+        <Select value={credential} onChange={(e) => setPicked(Number(e.target.value))}>
           {credentials.map((c) => (
             <option key={c.id} value={c.id}>
               {c.name} ({c.provider})
@@ -692,52 +901,46 @@ function UnlockForm({
   dataset,
   onClose,
   onDone,
-  onKey,
 }: {
   dataset: Safety["encrypted"][number];
   onClose: () => void;
   onDone: () => void;
-  onKey: (k: string) => void;
 }) {
-  const [passphrase, setPassphrase] = useState("");
+  const [secret, setSecret] = useState("");
+  // A folder encrypted with a key rather than a passphrase is unlocked with
+  // that key; asking for a passphrase it never had could only ever fail.
+  const byKey = dataset.keyFormat === "HEX";
   const { busy, error, submit } = useSubmit(async () => {
-    await post("/api/datasets/unlock", { id: dataset.id, passphrase });
+    await post(
+      "/api/datasets/unlock",
+      byKey ? { id: dataset.id, key: secret } : { id: dataset.id, passphrase: secret },
+    );
     onDone();
   });
   return (
     <Modal
       title={`Unlock ${dataset.name}`}
       onClose={onClose}
+      busy={busy}
       footer={
         <>
-          <button className="btn" onClick={onClose}>
+          <button className="btn" onClick={onClose} disabled={busy}>
             Cancel
           </button>
-          <button
-            className="btn"
-            disabled={busy}
-            onClick={() =>
-              void post<{ key: string }>("/api/datasets/export-key", { id: dataset.id, confirm: dataset.id })
-                .then((r) => {
-                  onKey(String(r.key));
-                  onClose();
-                })
-                .catch(() => undefined)
-            }
-          >
-            Export key
-          </button>
-          <button className="btn primary" disabled={busy || !passphrase} onClick={() => void submit(undefined as void)}>
+          <button className="btn primary" disabled={busy || !secret} onClick={() => void submit(undefined as void)}>
             {busy ? "Unlocking…" : "Unlock"}
           </button>
         </>
       }
     >
-      <Field label="Passphrase">
+      <Field
+        label={byKey ? "Key" : "Passphrase"}
+        hint={byKey ? "The 64-character key exported when it was unlocked." : undefined}
+      >
         <Input
           type="password"
-          value={passphrase}
-          onChange={(e) => setPassphrase(e.target.value)}
+          value={secret}
+          onChange={(e) => setSecret(e.target.value)}
           autoFocus
           autoComplete="off"
         />

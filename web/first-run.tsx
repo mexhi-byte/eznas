@@ -48,17 +48,38 @@ const hostOnly = (s: string) =>
 
 export function FirstRunSetup({ onDone, onSkip }: { onDone: () => void; onSkip: () => void }) {
   const [step, setStep] = useState<Step>("where");
-  const [host, setHost] = useState("");
+  const [host, setHostRaw] = useState("");
   const [candidates, setCandidates] = useState<Candidate[] | null>(null);
   const [cert, setCert] = useState<SeenCertificate | null>(null);
   const [certError, setCertError] = useState<string | null>(null);
   const [pin, setPin] = useState(true);
+  /*
+   * A server whose link is not verified — plain ws://, or https with nothing
+   * pinned — is only saved when the person has said so for this server. The
+   * console refuses otherwise: the API key is root on the NAS.
+   */
+  const [allowInsecure, setAllowInsecure] = useState(false);
   const [apiKey, setApiKey] = useState("");
   const [tested, setTested] = useState<TestResult | null>(null);
   const [name, setName] = useState("");
   const [sudoPassword, setSudoPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  /*
+   * A different address is a different machine until proven otherwise. The
+   * certificate looked at and the key tested belonged to the old one; carrying
+   * "tested" across let Next through for an address nothing had been tried
+   * against, and would have pinned the first machine's certificate to it.
+   */
+  const setHost = (next: string) => {
+    if (hostOnly(next) !== hostOnly(host)) {
+      setCert(null);
+      setCertError(null);
+      setTested(null);
+    }
+    setHostRaw(next);
+  };
 
   // A guess at the address, made once. Wrong guesses cost a glance.
   useEffect(() => {
@@ -83,6 +104,11 @@ export function FirstRunSetup({ onDone, onSkip }: { onDone: () => void; onSkip: 
     }
   }
 
+  const plain = /^\s*(ws|http):\/\//i.test(host);
+  const local = /^(localhost|127\.|\[?::1)/i.test(hostOnly(host));
+  /** Nothing would check who receives the key: no TLS, or TLS with nothing pinned. */
+  const unverified = !local && (plain || !(pin && cert));
+
   async function test() {
     setBusy(true);
     setTested(null);
@@ -91,6 +117,7 @@ export function FirstRunSetup({ onDone, onSkip }: { onDone: () => void; onSkip: 
         url: host,
         apiKey,
         fingerprint: pin && cert ? cert.fingerprint : null,
+        allowInsecure: unverified && allowInsecure,
       });
       setTested(r);
       if (r.ok && r.hostname && !name) setName(r.hostname);
@@ -111,6 +138,7 @@ export function FirstRunSetup({ onDone, onSkip }: { onDone: () => void; onSkip: 
         apiKey,
         fingerprint: pin && cert ? cert.fingerprint : null,
         sudoPassword: sudoPassword || undefined,
+        allowInsecure: unverified && allowInsecure,
       });
       setConnection(conn.id);
       onDone();
@@ -250,20 +278,47 @@ export function FirstRunSetup({ onDone, onSkip }: { onDone: () => void; onSkip: 
                 }}
                 placeholder="1-…"
                 autoComplete="off"
+                data-1p-ignore
+                data-lpignore="true"
                 autoFocus
               />
             </label>
             {tested && (
-              <p className={tested.ok ? "setup-ok" : "login-error"}>
+              <p className={tested.ok ? "setup-ok" : "login-error"} role={tested.ok ? "status" : "alert"}>
+                {tested.ok ? "✓ " : ""}
                 {tested.ok ? `Reached ${tested.hostname} running TrueNAS ${tested.version}.` : tested.error}
               </p>
+            )}
+            {unverified && (
+              <>
+                <Toggle
+                  checked={allowInsecure}
+                  onChange={(v) => {
+                    setAllowInsecure(v);
+                    setTested(null);
+                  }}
+                  label={
+                    plain ? "Allow an unencrypted connection to this NAS" : "Connect without checking the certificate"
+                  }
+                />
+                <p className="login-error" role="note">
+                  {plain
+                    ? "That address is not encrypted: the key would cross the network in the clear, and TrueNAS revokes a key it sees used over plain HTTP. Go back and use https, or switch this on to accept it."
+                    : "No certificate is pinned, so nothing checks which machine receives the key. Go back and pin it, or switch this on to accept that."}
+                </p>
+              </>
             )}
             <p>The key is stored encrypted on this console and is never sent back to a browser.</p>
             <div className="actions">
               <button type="button" className="btn aside" onClick={() => setStep("trust")}>
                 Back
               </button>
-              <button type="button" className="btn" onClick={() => void test()} disabled={!apiKey.trim() || busy}>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => void test()}
+                disabled={!apiKey.trim() || busy || (unverified && !allowInsecure)}
+              >
                 {busy ? "Testing…" : "Test"}
               </button>
               <button type="button" className="btn primary" disabled={!tested?.ok} onClick={() => setStep("files")}>
@@ -288,7 +343,7 @@ export function FirstRunSetup({ onDone, onSkip }: { onDone: () => void; onSkip: 
                 value={sudoPassword}
                 onChange={(e) => setSudoPassword(e.target.value)}
                 placeholder="leave empty to decide later"
-                autoComplete="off"
+                autoComplete="new-password"
                 autoFocus
               />
             </label>

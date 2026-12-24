@@ -160,7 +160,13 @@ export class TrueNas {
       }
     });
 
-    ws.on("message", (raw) => this.dispatch(raw.toString()));
+    ws.on("message", (raw) => {
+      try {
+        this.dispatch(raw.toString());
+      } catch (e) {
+        console.error("[truenas] could not read a message from the NAS:", e instanceof Error ? e.message : e);
+      }
+    });
 
     /*
      * A heartbeat, because a dead connection does not always say so.
@@ -224,6 +230,10 @@ export class TrueNas {
     } catch {
       return;
     }
+    // `null`, a number, a string: valid JSON and not a message. Reading `.id`
+    // off null threw inside the socket's listener, where nothing catches it,
+    // and took the whole console down on one odd frame.
+    if (!msg || typeof msg !== "object") return;
 
     if (typeof msg.id === "number" && this.pending.has(msg.id)) {
       const p = this.pending.get(msg.id)!;

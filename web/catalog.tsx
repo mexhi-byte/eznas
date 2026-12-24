@@ -5,6 +5,8 @@ import { AppDetailsModal } from "./app-details";
 import { QuestionList } from "./app-config";
 import { defaultsFor, hasVisibleQuestions, type Question } from "./app-schema";
 import { Field, Input, JobProgress, Modal, useSubmit } from "./ui";
+import { trackJob, untrackJob, useTrackedJobs } from "./c2-extras";
+import { useIsAdmin } from "./role";
 
 /* ---------------------------------------------------------------- catalog */
 
@@ -21,20 +23,32 @@ interface CatalogApp {
 export function CatalogPage() {
   const [q, setQ] = useState("");
   const [category, setCategory] = useState("");
+  // How many to show, remembered per search: a new search starts at one page.
+  const PAGE = 120;
+  const search = `${q}\n${category}`;
+  const [more, setMore] = useState<{ search: string; limit: number }>({ search, limit: PAGE });
+  const limit = more.search === search ? more.limit : PAGE;
   const { data, error, loading } = useResource<{ categories: string[]; total: number; apps: CatalogApp[] }>(
-    `/api/catalog?q=${encodeURIComponent(q)}&category=${encodeURIComponent(category)}`,
+    `/api/catalog?q=${encodeURIComponent(q)}&category=${encodeURIComponent(category)}&limit=${limit}`,
     0,
   );
   const [installing, setInstalling] = useState<CatalogApp | null>(null);
   const [detailing, setDetailing] = useState<CatalogApp | null>(null);
-  const [jobs, setJobs] = useState<Array<{ id: number; label: string }>>([]);
+  const jobs = useTrackedJobs();
+  const admin = useIsAdmin();
 
   return (
     <>
       <div className="page-head">
         <div>
           <h1>App catalog</h1>
-          <div className="page-sub">{data ? `${data.total} apps available` : " "}</div>
+          <div className="page-sub">
+            {data
+              ? data.apps.length < data.total
+                ? `Showing ${data.apps.length} of ${data.total} apps`
+                : `${data.total} app${data.total === 1 ? "" : "s"} available`
+              : " "}
+          </div>
         </div>
         <Input style={{ maxWidth: 240 }} placeholder="Search apps…" value={q} onChange={(e) => setQ(e.target.value)} />
       </div>
@@ -80,14 +94,31 @@ export function CatalogPage() {
               <button className="btn" onClick={() => setDetailing(a)}>
                 Details
               </button>
-              <button className="btn primary" onClick={() => setInstalling(a)}>
-                Install
-              </button>
+              {admin && (
+                <button className="btn primary" onClick={() => setInstalling(a)}>
+                  {a.installed ? "Install another" : "Install"}
+                </button>
+              )}
             </div>
           </div>
         ))}
         {!loading && !data?.apps.length && <Empty>Nothing matches that search.</Empty>}
       </div>
+      {data && data.apps.length < data.total && (
+        <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 16 }}>
+          <button
+            className="btn"
+            style={{ flex: "none" }}
+            disabled={loading}
+            onClick={() => setMore({ search, limit: limit + PAGE })}
+          >
+            {loading ? "Loading…" : "Show more"}
+          </button>
+          <span className="stat-foot">
+            {data.total - data.apps.length} more match. Searching by name narrows it faster.
+          </span>
+        </div>
+      )}
 
       {detailing && (
         <AppDetailsModal
@@ -99,16 +130,18 @@ export function CatalogPage() {
               <button className="btn" onClick={() => setDetailing(null)}>
                 Close
               </button>
-              <button
-                className="btn primary"
-                onClick={() => {
-                  const a = detailing;
-                  setDetailing(null);
-                  setInstalling(a);
-                }}
-              >
-                Install
-              </button>
+              {admin && (
+                <button
+                  className="btn primary"
+                  onClick={() => {
+                    const a = detailing;
+                    setDetailing(null);
+                    setInstalling(a);
+                  }}
+                >
+                  Install
+                </button>
+              )}
             </>
           }
         />
@@ -119,7 +152,7 @@ export function CatalogPage() {
           app={installing}
           onClose={() => setInstalling(null)}
           onStarted={(jobId, label) => {
-            setJobs((j) => [...j, { id: jobId, label }]);
+            trackJob(jobId, label);
             setInstalling(null);
           }}
         />
@@ -132,7 +165,12 @@ export function CatalogPage() {
               key={j.id}
               jobId={j.id}
               label={j.label}
-              onDone={() => setTimeout(() => setJobs((all) => all.filter((x) => x.id !== j.id)), 6000)}
+              onDone={(done) => {
+                // A finished install clears itself. A failed one stays, on
+                // this page and on Installed, until somebody dismisses it.
+                if (done.state === "SUCCESS") setTimeout(() => untrackJob(j.id), 6000);
+              }}
+              onDismiss={() => untrackJob(j.id)}
             />
           ))}
         </div>
@@ -182,6 +220,7 @@ function InstallForm({
       subtitle={`${schema?.version ?? app.latest_version} from the ${app.train} train`}
       onClose={onClose}
       wide={asksSomething}
+      busy={busy}
       footer={
         <>
           <button className="btn" onClick={onClose} disabled={busy}>

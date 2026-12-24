@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { bytes, post, useResource } from "./api";
 import { Card, Empty, ErrorBanner, Loading } from "./components";
-import { DangerConfirm, JobProgress } from "./ui";
+import { DangerConfirm } from "./ui";
+import { useJobs } from "./confirm-extras";
 import { DiskHealthModal } from "./disk-health";
 
 /* ------------------------------------------------------------------- disks */
@@ -16,6 +17,8 @@ interface Disk {
   pool: string | null;
   inUse: boolean;
   tempC: number | null;
+  /** Which part of a pool it is in — "spare" for a hot spare standing by. */
+  role?: string | null;
 }
 
 export function DisksPage() {
@@ -24,11 +27,13 @@ export function DisksPage() {
   const [found, setFound] = useState<string | null>(null);
   const [wiping, setWiping] = useState<Disk | null>(null);
   const [inspecting, setInspecting] = useState<string | null>(null);
-  const [jobs, setJobs] = useState<Array<{ id: number; label: string }>>([]);
+  const [scanError, setScanError] = useState<string | null>(null);
+  const { add: addJob, tray } = useJobs(() => void reload());
 
   async function rescan() {
     setScanning(true);
     setFound(null);
+    setScanError(null);
     try {
       const r = await post<{ unused: Array<{ name: string }> }>("/api/disks/rescan");
       await reload();
@@ -38,7 +43,8 @@ export function DisksPage() {
           : "No unused disks found.",
       );
     } catch (e) {
-      setFound(e instanceof Error ? e.message : String(e));
+      // A failure is not a result: it goes in the red banner, not the green box.
+      setScanError(`The scan did not finish: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setScanning(false);
     }
@@ -73,6 +79,7 @@ export function DisksPage() {
         </div>
       )}
 
+      {scanError && <ErrorBanner>{scanError}</ErrorBanner>}
       {error && <ErrorBanner>{error}</ErrorBanner>}
 
       <Card>
@@ -104,7 +111,10 @@ export function DisksPage() {
                     tabIndex={0}
                     onDoubleClick={() => setInspecting(d.name)}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter") setInspecting(d.name);
+                      // Only when the row itself has the focus. Enter on the
+                      // Wipe button inside it bubbles up here too, and used to
+                      // open the health dialog on top of the wipe dialog.
+                      if (e.key === "Enter" && e.target === e.currentTarget) setInspecting(d.name);
                     }}
                   >
                     <td className="mono" style={{ color: "var(--accent)" }}>
@@ -121,12 +131,15 @@ export function DisksPage() {
                     <td className="num">{bytes(d.size)}</td>
                     <td>
                       {d.inUse ? (
-                        <span className="pill info">{d.pool ?? "in use"}</span>
+                        <span className="pill info">
+                          {d.pool ?? "in use"}
+                          {d.role === "spare" ? " · spare" : ""}
+                        </span>
                       ) : (
                         <span className="pill mute">unassigned</span>
                       )}
                     </td>
-                    <td className="num" style={{ color: tempColour(d.tempC) }}>
+                    <td className="num" style={{ color: tempColour(d.tempC, d.name, d.type) }}>
                       {d.tempC === null ? "—" : `${d.tempC}°C`}
                     </td>
                     <td>
@@ -172,7 +185,7 @@ export function DisksPage() {
               confirm,
               mode: "QUICK",
             });
-            setJobs((j) => [...j, { id: jobId, label: `Wiping ${wiping.name}` }]);
+            addJob(jobId, `Wiping ${wiping.name}`);
             await reload();
           }}
           extra={
@@ -184,27 +197,18 @@ export function DisksPage() {
         />
       )}
 
-      {!!jobs.length && (
-        <div className="job-tray">
-          {jobs.map((j) => (
-            <JobProgress
-              key={j.id}
-              jobId={j.id}
-              label={j.label}
-              onDone={() => {
-                void reload();
-                setTimeout(() => setJobs((all) => all.filter((x) => x.id !== j.id)), 6000);
-              }}
-            />
-          ))}
-        </div>
-      )}
+      {tray}
     </>
   );
 }
 
-// Spinning rust is happy under about 40°C and worrying past 50.
-const tempColour = (t: number | null): string =>
-  t === null ? "var(--muted)" : t >= 50 ? "var(--bad)" : t >= 42 ? "var(--warn)" : "var(--ok)";
+// Spinning rust is happy under about 40°C and worrying past 50. Flash runs
+// hotter by design, NVMe hotter still — the same limits the server's verdict
+// uses, so a drive is not red in this column and green in its health dialog.
+const tempColour = (t: number | null, name: string, type: string): string => {
+  if (t === null) return "var(--muted)";
+  const [warn, bad] = /^nvme/i.test(name) ? [65, 75] : type === "SSD" ? [55, 65] : [42, 50];
+  return t >= bad ? "var(--bad)" : t >= warn ? "var(--warn)" : "var(--ok)";
+};
 
 /* ------------------------------------------------------------------ alerts */

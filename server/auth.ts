@@ -1,5 +1,7 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { sessionSecret } from "./store.js";
+import { dataFile, writeState } from "./paths.js";
 
 /**
  * Signed session cookies naming the account that holds them.
@@ -56,6 +58,7 @@ export function read(token: string | undefined): Session | null {
   // the token was mangled — in which case it is invalid anyway.
   if (mac.length !== expected.length) return null;
   if (!timingSafeEqual(Buffer.from(mac), Buffer.from(expected))) return null;
+  if (isRevoked(token)) return null;
 
   try {
     const payload = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as Session;
@@ -66,6 +69,63 @@ export function read(token: string | undefined): Session | null {
     return { ...payload, epoch: Number.isInteger(payload.epoch) ? payload.epoch : 0 };
   } catch {
     return null;
+  }
+}
+
+/*
+ * Signing out.
+ *
+ * A cookie is signed, not stored, so clearing it in the browser ended nothing
+ * on the server: a copy of it — from a proxy log, a shared machine's browser
+ * profile — kept working for the rest of its twelve hours. The ones that have
+ * been signed out are remembered until they would have expired anyway. Kept
+ * as a digest, so this file is not a list of usable cookies, and on disk, so
+ * a restart does not bring them back.
+ */
+const REVOKED_FILE = dataFile("REVOKED_FILE", "revoked-sessions.json");
+let revoked: Map<string, number> | null = null;
+
+function revokedList(): Map<string, number> {
+  if (revoked) return revoked;
+  revoked = new Map();
+  try {
+    if (existsSync(REVOKED_FILE)) {
+      const now = Date.now();
+      for (const [digest, expires] of Object.entries(JSON.parse(readFileSync(REVOKED_FILE, "utf8")) as object)) {
+        if (typeof expires === "number" && expires > now) revoked.set(digest, expires);
+      }
+    }
+  } catch {
+    /* an unreadable list is an empty one; the cookies in it expire on their own */
+  }
+  return revoked;
+}
+
+const digestOf = (token: string): string => createHash("sha256").update(token).digest("base64url");
+
+function isRevoked(token: string): boolean {
+  const list = revokedList();
+  const expires = list.get(digestOf(token));
+  if (expires === undefined) return false;
+  if (expires <= Date.now()) {
+    list.delete(digestOf(token));
+    return false;
+  }
+  return true;
+}
+
+/** End this one session: the cookie stops working here, whoever holds a copy of it. */
+export function revoke(token: string | undefined): void {
+  const session = read(token);
+  if (!token || !session) return;
+  const list = revokedList();
+  const now = Date.now();
+  for (const [digest, expires] of list) if (expires <= now) list.delete(digest);
+  list.set(digestOf(token), session.expires);
+  try {
+    writeState(REVOKED_FILE, JSON.stringify(Object.fromEntries(list)));
+  } catch (e) {
+    console.error("[auth] could not record a sign-out:", e instanceof Error ? e.message : e);
   }
 }
 

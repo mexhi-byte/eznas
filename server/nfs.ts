@@ -15,6 +15,8 @@ export interface NfsInput {
   readOnly: boolean;
   comment: string;
   maproot: boolean;
+  /** Said on purpose: a network so wide it is nearly everything. */
+  allowWide?: boolean;
 }
 
 const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
@@ -45,10 +47,30 @@ export function isNetwork(value: string): boolean {
   return false;
 }
 
+/**
+ * A network that is most of the address space.
+ *
+ * Refusing "/0" and accepting "0.0.0.0/1" — half of every address there is —
+ * refused the spelling rather than the thing. Nothing on a home or office
+ * network is wider than a /8; anything wider is the open export this dialog
+ * exists to prevent, and has to be asked for by name.
+ */
+export function isWideNetwork(value: string): boolean {
+  const at = value.lastIndexOf("/");
+  if (at <= 0) return false;
+  const addr = value.slice(0, at);
+  const bits = Number(value.slice(at + 1));
+  if (isIpv4(addr)) return bits < 8 || addr.startsWith("0.");
+  return bits < 16 || /^(::|0*:)/.test(addr);
+}
+
 /** A single machine: an address, or a name the NAS can resolve. */
 export function isHost(value: string): boolean {
   if (!value || /[\s/]/.test(value)) return false;
   if (isIpv4(value)) return true;
+  // Digits and dots that are not an address are a mistyped address, not a
+  // hostname: "192.168.1.256" passed the name pattern below and reached the NAS.
+  if (/^[\d.]+$/.test(value)) return false;
   if (/^[0-9a-fA-F:]+$/.test(value) && value.includes(":")) return true;
   return /^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)*$/.test(value);
 }
@@ -67,6 +89,11 @@ export function nfsPayload(input: NfsInput): Record<string, unknown> {
   for (const n of networks) {
     if (!isNetwork(n)) {
       throw new Error(`"${n}" is not a network. Use an address and a prefix, like 192.168.1.0/24.`);
+    }
+    if (isWideNetwork(n) && !input.allowWide) {
+      throw new Error(
+        `"${n}" covers most of the addresses there are, which makes this an export to anyone who can reach the NAS. Use your own network, like 192.168.1.0/24.`,
+      );
     }
   }
   for (const h of hosts) {

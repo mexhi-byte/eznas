@@ -146,6 +146,19 @@ export interface VdevMember {
  * counters are the only place they exist. The leaf names the partition
  * ("sdc1"), so the trailing number is stripped before comparing.
  */
+/**
+ * The disk a partition is on: "sdc1" is on sdc, "nvme0n1p2" on nvme0n1.
+ *
+ * Stripping trailing digits alone turned "nvme0n1p2" into "nvme0n1p", which
+ * matched nothing, so an NVMe pool member lost its error counters.
+ */
+export function wholeDiskOf(device: string): string {
+  const nvme = /^(nvme\d+n\d+)p\d+$/.exec(device);
+  if (nvme) return nvme[1];
+  if (/^nvme\d+n\d+$/.test(device)) return device;
+  return device.replace(/\d+$/, "");
+}
+
 export function vdevMemberOf(pools: PoolRow[], name: string): VdevMember | null {
   let found: VdevMember | null = null;
   for (const p of pools) {
@@ -153,7 +166,7 @@ export function vdevMemberOf(pools: PoolRow[], name: string): VdevMember | null 
     for (const [role, vdevs] of Object.entries(topo)) {
       for (const vdev of vdevs ?? []) {
         const walk = (node: VdevLeaf): void => {
-          if (node.disk === name || node.device === name || String(node.device ?? "").replace(/\d+$/, "") === name) {
+          if (node.disk === name || node.device === name || wholeDiskOf(String(node.device ?? "")) === name) {
             found = { pool: p.name, role, vdev: vdev.type ?? "stripe", status: node.status, stats: node.stats };
           }
           for (const c of node.children ?? []) walk(c);

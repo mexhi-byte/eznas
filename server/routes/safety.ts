@@ -1,4 +1,4 @@
-import { bodyOf, confirmed, json, optStr, str } from "../http.js";
+import { bodyOf, confirmed, json, optStr, str, underMnt } from "../http.js";
 import { poolIdOf, type PoolRow } from "../nas-shapes.js";
 import type { NasRouteContext } from "./context.js";
 import { cronOf } from "./snapshots.js";
@@ -21,6 +21,29 @@ interface Task extends Record<string, unknown> {
   job?: { state?: string; time_finished?: { $date: number } } | null;
   state?: { state?: string; datetime?: { $date: number } } | null;
 }
+
+/**
+ * The row a removal is about, and the name that must be typed back for it.
+ *
+ * The name is read from the NAS, never from the request: a request that names
+ * its own confirmation confirms nothing.
+ */
+async function taskNamed(
+  nas: NasRouteContext["nas"],
+  method: string,
+  id: number,
+  nameOf: (t: Task) => string,
+): Promise<string> {
+  const rows = await nas.call<Task[]>(method, [[["id", "=", id]]]);
+  const row = (rows ?? []).find((t) => t.id === id);
+  if (!row) throw new Error("That schedule is not there any more.");
+  return nameOf(row);
+}
+
+export const scrubName = (t: Task): string => String(t.pool_name ?? t.pool ?? t.id);
+export const smartName = (t: Task): string => String(t.desc || "").trim() || `self-test ${t.id}`;
+export const cloudName = (t: Task): string => String(t.description || "").trim() || `cloud task ${t.id}`;
+export const replName = (t: Task): string => String(t.name || "").trim() || `copy ${t.id}`;
 
 const when = (t: Task) => t.job?.time_finished?.$date ?? t.state?.datetime?.$date ?? null;
 const stateOf = (t: Task) => t.job?.state ?? t.state?.state ?? null;
@@ -62,6 +85,7 @@ export async function handleSafetyRoutes(ctx: NasRouteContext): Promise<boolean>
         schedule: t.schedule,
         enabled: t.enabled !== false,
         description: t.description ?? "",
+        confirmName: scrubName({ ...t, pool_name: (t.pool_name as string) ?? poolName(t.pool) }),
       })),
       smartTests: (smart ?? []).map((t) => ({
         id: t.id,
@@ -70,6 +94,7 @@ export async function handleSafetyRoutes(ctx: NasRouteContext): Promise<boolean>
         disks: Array.isArray(t.disks) ? t.disks.length : 0,
         schedule: t.schedule,
         description: t.desc ?? "",
+        confirmName: smartName(t),
       })),
       cloud: (cloud ?? []).map((t) => {
         const cred = t.credentials as { name?: string; provider?: string | { type?: string } } | undefined;
@@ -78,7 +103,9 @@ export async function handleSafetyRoutes(ctx: NasRouteContext): Promise<boolean>
           id: t.id,
           description: t.description ?? "",
           path: t.path,
-          direction: t.direction,
+          direction: t.direction === "PULL" ? "PULL" : "PUSH",
+          transferMode: String(t.transfer_mode ?? "COPY"),
+          confirmName: cloudName(t),
           provider: typeof cred?.provider === "string" ? cred.provider : (cred?.provider?.type ?? ""),
           credential: cred?.name ?? "",
           bucket: attrs.bucket ?? null,
@@ -104,6 +131,7 @@ export async function handleSafetyRoutes(ctx: NasRouteContext): Promise<boolean>
         enabled: t.enabled !== false,
         state: stateOf(t),
         lastAt: when(t),
+        confirmName: replName(t),
       })),
       snapshotTasks: (snapTasks ?? []).filter((t) => t.enabled !== false).length,
       encrypted: (datasets ?? []).map((d) => ({
@@ -143,6 +171,14 @@ export async function handleSafetyRoutes(ctx: NasRouteContext): Promise<boolean>
   }
   const scrubDel = /^\/api\/safety\/scrubs\/(\d+)$/.exec(path);
   if (scrubDel && method === "DELETE") {
+    const id = Number(scrubDel[1]);
+    const pools = await nas.call<Array<{ id: number; name: string }>>("pool.query").catch(() => []);
+    confirmed(
+      await bodyOf(req),
+      await taskNamed(nas, "pool.scrub.query", id, (t) =>
+        scrubName({ ...t, pool_name: t.pool_name ?? (pools ?? []).find((p) => p.id === t.pool)?.name }),
+      ),
+    );
     await nas.call("pool.scrub.delete", [Number(scrubDel[1])]);
     json(res, 200, { ok: true });
     return true;
@@ -172,6 +208,7 @@ export async function handleSafetyRoutes(ctx: NasRouteContext): Promise<boolean>
   }
   const smartDel = /^\/api\/safety\/smart-tests\/(\d+)$/.exec(path);
   if (smartDel && method === "DELETE") {
+    confirmed(await bodyOf(req), await taskNamed(nas, "smart.test.query", Number(smartDel[1]), smartName));
     await nas.call("smart.test.delete", [Number(smartDel[1])]);
     json(res, 200, { ok: true });
     return true;
@@ -200,17 +237,28 @@ export async function handleSafetyRoutes(ctx: NasRouteContext): Promise<boolean>
   if (path === "/api/safety/cloud" && method === "POST") {
     const b = await bodyOf(req);
     const direction = b.direction === "PULL" ? "PULL" : "PUSH";
+    const transferMode = b.transferMode === "SYNC" ? "SYNC" : "COPY";
+    // A cloud task reads or writes whatever path it is given, as root. Keep it
+    // to the pools, like every other path the console takes.
+    const localPath = underMnt(str(b, "path"));
+    if (localPath === "/mnt") throw new Error("Choose a folder inside a pool, not /mnt itself.");
+    // Anything that writes or deletes here rather than there is not a backup:
+    // a pull overwrites local files, and a sync deletes whatever the other
+    // side does not have. Both need the folder typed back.
+    if (direction === "PULL" || transferMode === "SYNC") confirmed(b, localPath);
+    const credential = Number(b.credential);
+    if (!Number.isInteger(credential) || credential <= 0) throw new Error("Choose the cloud account to use.");
     json(res, 200, {
       id: await nas.call("cloudsync.create", [
         {
           description: str(b, "description"),
-          path: str(b, "path"),
-          credentials: Number(b.credential),
+          path: localPath,
+          credentials: credential,
           direction,
           // COPY leaves what is already in the bucket alone; SYNC would delete
           // there whatever was deleted here, which is the one thing a backup
           // must not do by default.
-          transfer_mode: b.transferMode === "SYNC" ? "SYNC" : "COPY",
+          transfer_mode: transferMode,
           attributes: { bucket: str(b, "bucket"), folder: optStr(b, "folder") ?? "" },
           schedule: cronOf(b.schedule ?? { minute: "0", hour: "1" }),
           enabled: true,
@@ -222,11 +270,21 @@ export async function handleSafetyRoutes(ctx: NasRouteContext): Promise<boolean>
   }
   const cloudRun = /^\/api\/safety\/cloud\/(\d+)\/run$/.exec(path);
   if (cloudRun && method === "POST") {
+    const id = Number(cloudRun[1]);
+    const rows = await nas.call<Task[]>("cloudsync.query", [[["id", "=", id]]]);
+    const task = (rows ?? []).find((t) => t.id === id);
+    if (!task) throw new Error("That cloud task is not there any more.");
+    // Running a push-and-copy is harmless at any hour. Running a pull, or a
+    // sync, changes or deletes files, so it is confirmed like a removal.
+    if (task.direction === "PULL" || task.transfer_mode === "SYNC" || task.transfer_mode === "MOVE") {
+      confirmed(await bodyOf(req), cloudName(task));
+    }
     json(res, 200, { jobId: await nas.startJob("cloudsync.sync", [Number(cloudRun[1])]) });
     return true;
   }
   const cloudDel = /^\/api\/safety\/cloud\/(\d+)$/.exec(path);
   if (cloudDel && method === "DELETE") {
+    confirmed(await bodyOf(req), await taskNamed(nas, "cloudsync.query", Number(cloudDel[1]), cloudName));
     await nas.call("cloudsync.delete", [Number(cloudDel[1])]);
     json(res, 200, { ok: true });
     return true;
@@ -268,6 +326,7 @@ export async function handleSafetyRoutes(ctx: NasRouteContext): Promise<boolean>
   }
   const replDel = /^\/api\/safety\/replication\/(\d+)$/.exec(path);
   if (replDel && method === "DELETE") {
+    confirmed(await bodyOf(req), await taskNamed(nas, "replication.query", Number(replDel[1]), replName));
     await nas.call("replication.delete", [Number(replDel[1])]);
     json(res, 200, { ok: true });
     return true;
@@ -286,18 +345,26 @@ export async function handleSafetyRoutes(ctx: NasRouteContext): Promise<boolean>
       return true;
     }
     if (dsAction[1] === "unlock") {
-      const passphrase = str(b, "passphrase");
+      // A folder is unlocked with whichever it was encrypted with.
+      const key = optStr(b, "key");
+      const secret = key ? { key } : { passphrase: str(b, "passphrase") };
       const result = await nas.runJob("pool.dataset.unlock", [
         id,
-        { datasets: [{ name: id, passphrase }], recursive: true },
+        { datasets: [{ name: id, ...secret }], recursive: true },
       ]);
       const r = result.result as { failed?: Record<string, unknown>; unlocked?: string[] } | null;
-      if (r?.failed && Object.keys(r.failed).length) throw new Error("That passphrase did not unlock it.");
+      if (r?.failed && Object.keys(r.failed).length)
+        throw new Error(key ? "That key did not unlock it." : "That passphrase did not unlock it.");
       json(res, 200, { ok: true, unlocked: r?.unlocked ?? [id] });
       return true;
     }
     confirmed(b, id);
     const key = await nas.runJob("pool.dataset.export_key", [id]);
+    if (!key.result) {
+      throw new Error(
+        "The NAS gave no key. A folder locked with a passphrase has none to export, and a locked one must be unlocked first.",
+      );
+    }
     json(res, 200, { key: key.result });
     return true;
   }

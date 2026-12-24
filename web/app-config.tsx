@@ -3,6 +3,7 @@ import { put, useResource } from "./api";
 import { ErrorBanner, Loading } from "./components";
 import { Field, Input, Modal, Select, Toggle } from "./ui";
 import type { Question } from "./app-schema";
+import { httpUrl } from "./c2-extras";
 
 /* -------------------------------------------------------------------- types */
 
@@ -46,7 +47,9 @@ export function AppConfigModal({
   const [failed, setFailed] = useState<string | null>(null);
 
   const values = draft ?? data?.values ?? {};
-  const portal = Object.values(data?.portals ?? {})[0];
+  const portal = Object.values(data?.portals ?? {})
+    .map(httpUrl)
+    .find(Boolean);
 
   async function save() {
     setBusy(true);
@@ -81,6 +84,7 @@ export function AppConfigModal({
       subtitle={data ? `${data.version} · ${data.custom ? "custom app" : "from the catalog"}` : "Reading the app…"}
       onClose={onClose}
       wide
+      busy={busy}
       footer={
         <>
           {portal && (

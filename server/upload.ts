@@ -1,8 +1,7 @@
-import { request } from "node:https";
 import type { TrueNas } from "./truenas.js";
 import { HttpError } from "./http.js";
 import type { Connection } from "./store.js";
-import { connectPinned, httpBase } from "./pinned.js";
+import { connectPinned, httpBase, requestFor } from "./pinned.js";
 
 /**
  * Putting a file onto the NAS.
@@ -45,9 +44,11 @@ export interface UploadEnvelope {
 
 export function uploadForm(boundary: string, target: string, filename: string, size: number): UploadEnvelope {
   const name = safeName(filename);
-  // 420 is 0o644. JSON has no octal, and a decimal that looks like a mistake is
-  // better than an 0o644 literal that arrives as the string "0o644".
-  const job = JSON.stringify({ method: "filesystem.put", params: [target, { mode: 420 }] });
+  // No mode. Asking for 0644 made the NAS chmod the file after writing it,
+  // and on a dataset with an ACL a chmod rewrites the mask: the people the
+  // share was set up for could read what was uploaded and not change it. Left
+  // alone, the file gets what the folder's defaults give it.
+  const job = JSON.stringify({ method: "filesystem.put", params: [target, {}] });
 
   const prologue = Buffer.from(
     `--${boundary}\r\n` +
@@ -77,6 +78,11 @@ function newBoundary(): string {
   return `----eznas${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
 }
 
+/** How long an upload may go without a byte arriving before it is given up on. */
+const STALL_MS = 90_000;
+/** How long the NAS has to say it has the file, once it has all been sent. */
+const SETTLE_MS = 10 * 60_000;
+
 /**
  * Stream one file to the NAS.
  *
@@ -90,6 +96,7 @@ export async function uploadTo(
   target: string,
   body: NodeJS.ReadableStream,
   size: number,
+  stallMs = STALL_MS,
 ): Promise<void> {
   const boundary = newBoundary();
   const filename = target.split("/").pop() ?? "";
@@ -101,8 +108,34 @@ export async function uploadTo(
   const socket = await connectPinned(conn);
   const base = httpBase(conn);
 
-  return await new Promise<void>((resolve, reject) => {
-    const req = request(
+  return await new Promise<void>((resolvePromise, rejectPromise) => {
+    /*
+     * A transfer that has stopped moving is over, whatever the sockets say.
+     *
+     * There was no clock on this at all: a NAS that stopped reading, or a
+     * browser whose network went away without closing the connection, left
+     * the request open for ever, holding a connection to the NAS and a
+     * half-written file.
+     */
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    const settle = () => clearTimeout(watchdog);
+    const resolve = () => {
+      settle();
+      resolvePromise();
+    };
+    const reject = (e: Error) => {
+      settle();
+      rejectPromise(e);
+    };
+    const expect = (ms: number, what: string) => {
+      clearTimeout(watchdog);
+      watchdog = setTimeout(() => {
+        req.destroy();
+        reject(new HttpError(what, 400));
+      }, ms);
+    };
+
+    const req = requestFor(conn)(
       {
         protocol: base.protocol,
         hostname: base.hostname,
@@ -157,8 +190,17 @@ export async function uploadTo(
     // A browser that hangs up mid-upload must tear down the NAS side too,
     // rather than leave it waiting for a body that will never finish.
     body.on("error", (e: Error) => req.destroy(e));
+    let ended = false;
+    body.on("end", () => {
+      ended = true;
+    });
+    body.on("close", () => {
+      if (!ended) req.destroy(new Error("the upload was cancelled"));
+    });
 
     req.write(prologue);
+    const STALLED = `nothing arrived for ${Math.round(stallMs / 1000)} seconds, so the upload was stopped`;
+    expect(stallMs, STALLED);
 
     /*
      * Count what actually arrives, because content-length is a promise.
@@ -173,6 +215,7 @@ export async function uploadTo(
     let seen = 0;
     body.on("data", (chunk: Buffer | string) => {
       seen += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
+      expect(stallMs, STALLED);
     });
     body.pipe(req, { end: false });
     body.on("end", () => {
@@ -188,6 +231,7 @@ export async function uploadTo(
         return;
       }
       req.end(epilogue);
+      expect(SETTLE_MS, "the NAS took the file and then never said it had it");
     });
   });
 }

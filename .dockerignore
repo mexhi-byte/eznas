@@ -11,6 +11,12 @@ docs
 test
 vitest.config.ts
 coverage
+.e2e-data
+test-results
+playwright-report
+playwright.config.ts
+e2e
+mock
 scripts
 deploy
 .oxlintrc.json

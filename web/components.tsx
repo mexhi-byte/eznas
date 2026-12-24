@@ -116,7 +116,8 @@ export function Sparkline({
 }) {
   const w = 240;
   const h = 38;
-  if (points.length < 2) return <svg className="spark" viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" />;
+  if (points.length < 2)
+    return <svg className="spark" viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" aria-hidden="true" />;
 
   const top = max ?? Math.max(...points, 1);
   const step = w / (points.length - 1);
@@ -126,7 +127,7 @@ export function Sparkline({
   const id = `fill-${color.replace(/[^a-z]/gi, "")}`;
 
   return (
-    <svg className="spark" viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none">
+    <svg className="spark" viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" aria-hidden="true">
       <defs>
         <linearGradient id={id} x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stopColor={color} stopOpacity="0.32" />
@@ -144,7 +145,11 @@ export function Empty({ children }: { children: ReactNode }) {
 }
 
 export function ErrorBanner({ children }: { children: ReactNode }) {
-  return <div className="error-banner">{children}</div>;
+  return (
+    <div className="error-banner" role="alert">
+      {children}
+    </div>
+  );
 }
 
 export function Loading({ rows = 3 }: { rows?: number }) {

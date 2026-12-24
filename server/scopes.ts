@@ -100,3 +100,79 @@ export function searchRoots(folders: readonly string[], root: string): string[] 
   if (!inside.length) throw new HttpError("This account does not have access to that folder.", 403);
   return inside;
 }
+
+/* ------------------------------------------------- what no viewer may open */
+
+/**
+ * The console's own state, and the apps' secrets.
+ *
+ * A folder scope is opt-in, and an account without one sees every folder —
+ * which, on an install made by `install.sh`, includes /mnt/<pool>/eznas: the
+ * env file holding the session-signing secret, the accounts file, the stored
+ * API keys and the key they are encrypted with. A viewer who could download
+ * those could sign an administrator's session and open a root shell. Refusing
+ * the backup route to viewers meant nothing while the same files were one
+ * click away in Files.
+ *
+ * So these are refused to every account that is not an administrator, scoped
+ * or not, on the path asked for and again on the path it resolves to:
+ *
+ *  - anything under /mnt/.ix-apps, where TrueNAS keeps every app's
+ *    configuration, passwords included;
+ *  - the console's install folder, when it is known (EZNAS_HOST_DIR, which
+ *    the installer sets — the console cannot see its NAS-side path from
+ *    inside a container);
+ *  - the state files by name, wherever they are, because it often is not
+ *    known. Refusing a viewer every file called accounts.json costs little;
+ *    serving the one that matters costs the NAS.
+ *
+ * An administrator is not restricted: an administrator can download the same
+ * things as a backup, and has a shell.
+ */
+const STATE_FILE =
+  /^(eznas\.env|(accounts|connections|settings|events)\.json|connections\.json\.key|audit\.jsonl)([.~-].*)?$/i;
+
+/** Files whose presence marks a folder as the console's own data folder. */
+const DATA_MARKERS = new Set(["connections.json.key", "accounts.json", "connections.json", "eznas.env"]);
+
+const hostDir = (): string | null => {
+  const raw = (process.env.EZNAS_HOST_DIR ?? "").trim();
+  if (!raw.startsWith("/")) return null;
+  const dir = clean(raw);
+  // "/" or "/mnt" would refuse everything, which is a misconfiguration and
+  // not a wish.
+  return dir === "/" || dir === "/mnt" ? null : dir;
+};
+
+/** Whether this path is one a viewer is never served, whatever their folders. */
+export function isOffLimits(path: string): boolean {
+  const p = clean(path);
+  const parts = p.split("/").filter(Boolean);
+  if (parts[0] === "mnt" && parts.includes(".ix-apps")) return true;
+  const host = hostDir();
+  if (host && (p === host || p.startsWith(`${host}/`))) return true;
+  return STATE_FILE.test(parts[parts.length - 1] ?? "");
+}
+
+/** Whether a listing is of the console's own data folder, going by what is in it. */
+export function looksLikeConsoleData(names: Iterable<unknown>): boolean {
+  for (const n of names) if (DATA_MARKERS.has(String(n))) return true;
+  return false;
+}
+
+const DENIED = "This account does not have access to that.";
+
+/** Refuse a viewer a path that is off limits. Administrators pass. */
+export function requireAllowed(account: Pick<Account, "role">, ...paths: string[]): void {
+  if (account.role === "admin") return;
+  for (const p of paths) if (isOffLimits(p)) throw new HttpError(DENIED, 403);
+}
+
+/** Refuse a viewer a folder whose contents say it is the console's own. */
+export function requireNotConsoleData(account: Pick<Account, "role">, names: Iterable<unknown>): void {
+  if (account.role === "admin") return;
+  if (looksLikeConsoleData(names)) throw new HttpError(DENIED, 403);
+}
+
+/** A path with any trailing slash gone, so two spellings of a folder compare equal. */
+export const tidyPath = (path: string): string => clean(path);

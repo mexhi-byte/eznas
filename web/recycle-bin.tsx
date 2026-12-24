@@ -30,6 +30,8 @@ export function RecycleBin({ path, onClose, onChanged }: { path: string; onClose
   const [emptying, setEmptying] = useState(false);
   const [confirmText, setConfirmText] = useState("");
   const [restoring, setRestoring] = useState<BinEntry | null>(null);
+  // Where the last item actually went, when that is not where it was sent.
+  const [landed, setLanded] = useState<string | null>(null);
 
   const total = (data?.entries ?? []).reduce((s, e) => s + (e.size ?? 0), 0);
 
@@ -37,7 +39,14 @@ export function RecycleBin({ path, onClose, onChanged }: { path: string; onClose
     setBusy(entry.path);
     setFailed(null);
     try {
-      await put("/api/files/recycle", { path: entry.path, ...where });
+      setLanded(null);
+      const result = await put<{ path: string; movedAside: boolean }>("/api/files/recycle", {
+        path: entry.path,
+        ...where,
+      });
+      // The name was taken, so it went beside what is there. Said here,
+      // because otherwise the file to look for is not the one expected.
+      if (result?.movedAside) setLanded(result.path);
       setRestoring(null);
       await reload();
       onChanged();
@@ -92,6 +101,11 @@ export function RecycleBin({ path, onClose, onChanged }: { path: string; onClose
     >
       {error && <ErrorBanner>{error}</ErrorBanner>}
       {failed && <ErrorBanner>{failed}</ErrorBanner>}
+      {landed && (
+        <p className="modal-text" role="status">
+          Something with that name was already there, so it was put back as <strong className="mono">{landed}</strong>.
+        </p>
+      )}
       {loading && !data && <Loading rows={3} />}
 
       {data && !data.entries.length && (
@@ -280,7 +294,7 @@ function RestoreTo({
             </p>
           )}
           <p className="modal-text">
-            The folder has to exist already. It keeps the name <strong className="mono">{originalName}</strong>.
+            The folder is made if it is not there. It keeps the name <strong className="mono">{originalName}</strong>.
           </p>
         </Field>
       )}

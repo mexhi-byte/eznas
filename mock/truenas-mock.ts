@@ -588,6 +588,95 @@ const tree: Record<string, Array<{ name: string; type: "DIRECTORY" | "FILE"; siz
   "/mnt/fast": [{ name: "apps", type: "DIRECTORY", size: 0, mount: true }],
 };
 
+/* ---------------------------------------------------- the tree, as a disk */
+
+type Node = { name: string; type: "DIRECTORY" | "FILE"; size: number; mount?: boolean };
+const dirOf = (path: string): string => path.slice(0, path.lastIndexOf("/")) || "/";
+const baseOf = (path: string): string => path.slice(path.lastIndexOf("/") + 1);
+
+function entryAt(path: string): Node | undefined {
+  return tree[dirOf(path)]?.find((e) => e.name === baseOf(path));
+}
+
+/** mkdir -p */
+function makeDirs(path: string): void {
+  if (path === "/mnt" || path === "/" || entryAt(path)) return;
+  makeDirs(dirOf(path));
+  (tree[dirOf(path)] ??= []).push({ name: baseOf(path), type: "DIRECTORY", size: 0 });
+  tree[path] ??= [];
+}
+
+/** mv, with everything beneath it. False if there is nothing at `from`. */
+function moveNode(from: string, to: string): boolean {
+  const node = entryAt(from);
+  if (!node) return false;
+  tree[dirOf(from)] = tree[dirOf(from)]!.filter((e) => e !== node);
+  makeDirs(dirOf(to));
+  (tree[dirOf(to)] ??= []).push({ ...node, name: baseOf(to), mount: false });
+  for (const key of Object.keys(tree)) {
+    if (key === from || key.startsWith(`${from}/`)) {
+      tree[`${to}${key.slice(from.length)}`] = tree[key]!;
+      delete tree[key];
+    }
+  }
+  return true;
+}
+
+function removeInside(dir: string): void {
+  for (const key of Object.keys(tree)) if (key.startsWith(`${dir}/`)) delete tree[key];
+  if (tree[dir]) tree[dir] = [];
+}
+
+/**
+ * The few commands the console sends, carried out on the tree.
+ *
+ * Not a shell: it recognises the exact lines nas-exec.ts builds — move,
+ * recycle, restore, empty — and answers with the exit status the real script
+ * would give. Anything else exits 0 having printed nothing, which is what
+ * sends a search down its listdir fallback.
+ */
+function runCommand(line: string): { code: number; said: string } {
+  const quoted = /'((?:[^']|'\\'')*)'/g;
+  const unquote = (q: string) => q.replace(/'\\''/g, "'");
+  const script = /^\(?\s*sh -c '(?:[^']|'\\'')*' (\w+)((?: '(?:[^']|'\\'')*')+)\s*\)?$/.exec(line.trim());
+  if (!script) return { code: 0, said: "" };
+  const args = [...script[2]!.matchAll(quoted)].map((m) => unquote(m[1]!));
+  const [a, b, c] = args as [string, string, string];
+  const missing = { code: 1, said: `mv: cannot stat '${a}': No such file or directory\r\n` };
+  switch (script[1]) {
+    case "mv":
+      if (entryAt(b)) return { code: 17, said: "" };
+      return moveNode(a, b) ? { code: 0, said: "" } : missing;
+    case "recycle":
+      return moveNode(a, entryAt(b) ? c : b) ? { code: 0, said: "" } : missing;
+    case "restore":
+      if (entryAt(b)) return moveNode(a, c) ? { code: 18, said: "" } : missing;
+      return moveNode(a, b) ? { code: 0, said: "" } : missing;
+    case "empty":
+      removeInside(a);
+      return { code: 0, said: "" };
+    default:
+      return { code: 0, said: "" };
+  }
+}
+
+/** Run a decoded script: its commands in turn, a step marker after each. */
+function runScript(script: string): { output: string; code: number } {
+  let output = "";
+  let code = 0;
+  for (const line of script.split("\n")) {
+    const step = /^printf '\\n(__EZ_[0-9a-f]+_I\d+_)%s__\\n' "\$\?"$/.exec(line.trim());
+    if (step) {
+      output += `\r\n${step[1]}${code}__\r\n`;
+      continue;
+    }
+    const result = runCommand(line);
+    output += result.said;
+    code = result.code;
+  }
+  return { output, code };
+}
+
 /* ------------------------------------------------------------- answers */
 
 type Params = unknown[];
@@ -609,10 +698,46 @@ const filterBy = <T extends Record<string, unknown>>(rows: T[], filters: unknown
 
 let nextId = 5000;
 const job = () => ++nextId;
+
+/** API keys the mock accepts: the one it starts with, and any made by `api_key.create`. */
+const apiKeys: Array<{ id: number; name: string; username: string; key: string; expires_at: null }> = [
+  {
+    id: Number(/^(\d+)-/.exec(API_KEY)?.[1] ?? 1),
+    name: "eznas",
+    username: "truenas_admin",
+    key: API_KEY,
+    expires_at: null,
+  },
+];
 const rows = (n: number, gen: (i: number) => number[]) => Array.from({ length: n }, (_, i) => gen(i));
 
 const handlers: Record<string, (p: Params) => unknown> = {
-  "auth.login_with_api_key": (p) => arg<string>(p, 0) === API_KEY,
+  "auth.login_with_api_key": (p) => apiKeys.some((k) => k.key === arg<string>(p, 0)),
+  "auth.me": () => ({
+    pw_name: "truenas_admin",
+    pw_uid: 950,
+    account_attributes: ["LOCAL", "SYS_ADMIN"],
+    privilege: { roles: ["FULL_ADMIN"], web_shell: true, webui_access: true },
+  }),
+  "api_key.query": (p) => {
+    const filters = arg<Array<[string, string, unknown]>>(p, 0) ?? [];
+    return apiKeys
+      .filter((k) => filters.every(([field, , value]) => (k as Record<string, unknown>)[field] === value))
+      .map(({ key: _key, ...row }) => row);
+  },
+  "api_key.create": (p) => {
+    const input = arg<{ name: string; username: string }>(p, 0);
+    const id = Math.max(...apiKeys.map((k) => k.id)) + 1;
+    const row = { id, name: input.name, username: input.username, key: `${id}-${"m".repeat(64)}`, expires_at: null };
+    apiKeys.push(row);
+    return row;
+  },
+  "api_key.delete": (p) => {
+    const at = apiKeys.findIndex((k) => k.id === arg<number>(p, 0));
+    if (at < 0) throw new Error("no such key");
+    apiKeys.splice(at, 1);
+    return true;
+  },
   "auth.generate_token": () => "mock-shell-token",
   "core.subscribe": () => true,
   "core.get_methods": () => ({
@@ -853,8 +978,8 @@ const handlers: Record<string, (p: Params) => unknown> = {
   "app.update": () => job(),
   "app.upgrade": () => job(),
   "app.delete": () => job(),
-  "app.start": () => null,
-  "app.stop": () => null,
+  "app.start": () => job(),
+  "app.stop": () => job(),
   "app.redeploy": () => job(),
   "catalog.get_app_details": (p) => {
     const row = catalog.find((c) => c.name === arg(p, 0)) ?? catalog[0];
@@ -940,7 +1065,9 @@ const handlers: Record<string, (p: Params) => unknown> = {
   "group.delete": () => true,
   "filesystem.listdir": (p) => {
     const path = String(arg(p, 0)).replace(/\/+$/, "") || "/mnt";
-    const list = tree[path];
+    // A folder its parent lists is there, whether or not anything was written
+    // for it: it is empty, not missing.
+    const list = tree[path] ?? (entryAt(path)?.type === "DIRECTORY" ? [] : undefined);
     if (!list) throw new Error(`[ENOENT] Directory ${path} does not exist`);
     return list.map((e) => ({
       name: e.name,
@@ -968,7 +1095,27 @@ const handlers: Record<string, (p: Params) => unknown> = {
       avail_bytes: ds ? Number(ds.available.parsed) : 0,
     };
   },
-  "filesystem.stat": (p) => ({ realpath: arg(p, 0), type: "DIRECTORY", size: 0, mode: 16877, uid: 3001, gid: 3001 }),
+  "filesystem.stat": (p) => {
+    const path = String(arg(p, 0)).replace(/\/+$/, "") || "/mnt";
+    const parent = path.slice(0, path.lastIndexOf("/")) || "/";
+    const found = entryAt(path);
+    // Truthful where the tree knows the folder it would be in; anywhere else
+    // it answers as it always did, so a page asking about a path the fixtures
+    // never described still renders.
+    if (!found && path !== "/mnt" && (tree[parent] || entryAt(parent))) {
+      throw new Error(`[ENOENT] Path ${path} not found`);
+    }
+    const isFile = found?.type === "FILE";
+    return {
+      realpath: path,
+      type: isFile ? "FILE" : "DIRECTORY",
+      size: found?.size ?? 0,
+      mode: isFile ? 33188 : 16877,
+      uid: 3001,
+      gid: 3001,
+      mtime: now / 1000,
+    };
+  },
   "filesystem.getacl": (p) => ({
     path: arg(p, 0),
     uid: 3001,
@@ -999,6 +1146,7 @@ const handlers: Record<string, (p: Params) => unknown> = {
     },
   ],
   "interface.has_pending_changes": () => false,
+  "interface.checkin_waiting": () => null,
   "interface.update": () => true,
   "interface.commit": () => true,
   "interface.checkin": () => true,
@@ -1151,8 +1299,31 @@ function api(ws: WebSocket): void {
 function shell(ws: WebSocket): void {
   let ready = false;
   let logs: ReturnType<typeof setInterval> | null = null;
+  // The script the console is spelling out, a base64 line at a time.
+  let spelled = "";
   ws.on("message", (raw) => {
     const text = raw.toString();
+    if (ready && text.endsWith("\r") && text.length > 1) {
+      // The console's own lines — see runScript in server/nas-exec.ts. They
+      // are carried out, not echoed.
+      const line = text.slice(0, -1);
+      if (line === "unset HISTFILE; stty -echo") return;
+      if (line === "__ez=") {
+        spelled = "";
+        return;
+      }
+      const chunk = /^__ez="\$\{__ez\}([A-Za-z0-9+/=]*)"$/.exec(line);
+      if (chunk) {
+        spelled += chunk[1];
+        return;
+      }
+      const last = /base64 -d.*printf '_%s_%s__\\n' ([0-9a-f]+) "\$__rc"$/.exec(line);
+      if (last) {
+        const { output, code } = runScript(Buffer.from(spelled, "base64").toString("utf8"));
+        ws.send(`${output}\r\n__EZ_${last[1]}_${code}__\r\n`);
+        return;
+      }
+    }
     if (!ready) {
       ready = true;
       let command = "";

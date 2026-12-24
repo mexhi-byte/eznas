@@ -1,4 +1,7 @@
 import { connect, type TLSSocket, type PeerCertificate } from "node:tls";
+import { connect as connectPlain, type Socket } from "node:net";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
 import type { WebSocket } from "ws";
 import type { Connection } from "./store.js";
 
@@ -29,6 +32,10 @@ export function httpBase(conn: Connection): URL {
   return new URL(conn.url.replace(/^ws/, "http").replace(/\/api\/current$/, ""));
 }
 
+/** `http.request` or `https.request`, whichever this server speaks. */
+export const requestFor = (conn: Connection): typeof httpsRequest =>
+  httpBase(conn).protocol === "https:" ? httpsRequest : (httpRequest as typeof httpsRequest);
+
 /**
  * Open a verified connection, or fail having sent nothing.
  *
@@ -37,9 +44,34 @@ export function httpBase(conn: Connection): URL {
  * that has not set one. What must not happen is a pin that is checked too
  * late to mean anything.
  */
-export function connectPinned(conn: Connection, timeoutMs = 30_000): Promise<TLSSocket> {
+export function connectPinned(conn: Connection, timeoutMs = 30_000): Promise<TLSSocket | Socket> {
   const base = httpBase(conn);
   const port = Number(base.port || (base.protocol === "https:" ? 443 : 80));
+
+  /*
+   * A server added as ws:// has no TLS to speak. This used to open a TLS
+   * connection to it regardless, so every upload, preview and download to
+   * such a server failed on the handshake while the rest of the console
+   * worked. There is no certificate and so no pin to check; that is what the
+   * person chose when they typed ws://, and the JSON-RPC socket already
+   * carries the API key the same way.
+   */
+  if (base.protocol !== "https:") {
+    return new Promise<Socket>((resolve, reject) => {
+      const socket = connectPlain({ host: base.hostname, port }, () => {
+        clearTimeout(timer);
+        resolve(socket);
+      });
+      const timer = setTimeout(() => {
+        socket.destroy();
+        reject(new Error("the NAS took too long to answer"));
+      }, timeoutMs);
+      socket.on("error", (e) => {
+        clearTimeout(timer);
+        reject(new Error(`could not reach the NAS: ${e.message}`));
+      });
+    });
+  }
 
   return new Promise<TLSSocket>((resolve, reject) => {
     const socket = connect(

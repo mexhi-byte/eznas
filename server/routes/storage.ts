@@ -2,6 +2,91 @@ import { bodyOf, confirmed, json, optStr, str } from "../http.js";
 import { num, poolIdOf, summarisePool, sval, type PoolRow } from "../nas-shapes.js";
 import type { NasRouteContext } from "./context.js";
 import { recommendLayouts } from "../layout.js";
+import { forecast, history, recordUsage } from "../forecast.js";
+import * as store from "../store.js";
+
+/**
+ * A name out of the URL path, as the person typed it.
+ *
+ * The browser percent-encodes a pool called "my pool" as "my%20pool"; compared
+ * raw against the NAS's own name it matched nothing, so such a pool could not
+ * be scrubbed, disconnected or confirmed.
+ */
+export function nameFromPath(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new Error("That name is not valid.");
+  }
+}
+
+interface UnusedDisk {
+  name: string;
+  size: number;
+  type?: string;
+  model?: string;
+  serial?: string;
+  exported_zpool?: string | null;
+  partitions?: unknown[];
+}
+
+/**
+ * What a drive that is in no pool still carries, in words, or null for a
+ * blank one.
+ *
+ * "Unused" means "not in an imported pool", not "empty": a drive pulled from
+ * another NAS, or one whose pool was disconnected here, is unused and full of
+ * somebody's data. Building a pool over it erases that.
+ */
+export function previousContents(d: UnusedDisk): string | null {
+  if (d.exported_zpool) return `Holds the disconnected pool "${d.exported_zpool}".`;
+  const parts = Array.isArray(d.partitions) ? d.partitions.length : 0;
+  if (parts > 0) return `Has ${parts} partition${parts === 1 ? "" : "s"} from an earlier use.`;
+  return null;
+}
+
+/**
+ * Check a request to build a pool against what the NAS says is there.
+ *
+ * Pure, so the rule is testable: every drive must be one the NAS lists as
+ * unused, the pool's name must be typed back, and a drive that carries
+ * something must be named again in `overwrite` — so the person saw that
+ * drive's warning rather than "all unused drives".
+ */
+export function checkPoolCreate(
+  body: Record<string, unknown>,
+  unused: UnusedDisk[],
+): { name: string; disks: string[] } {
+  const name = str(body, "name");
+  const disks = Array.isArray(body.disks) ? body.disks.map(String) : [];
+  if (!disks.length) throw new Error("Select at least one disk.");
+  if (new Set(disks).size !== disks.length) throw new Error("A drive is listed twice.");
+  confirmed(body, name);
+  const byName = new Map(unused.map((d) => [d.name, d]));
+  const overwrite = new Set(Array.isArray(body.overwrite) ? body.overwrite.map(String) : []);
+  for (const disk of disks) {
+    const d = byName.get(disk);
+    if (!d) throw new Error(`${disk} is not an unused drive on this NAS. Reload and choose again.`);
+    const prior = previousContents(d);
+    if (prior && !overwrite.has(disk)) {
+      throw new Error(`${disk} is not empty. ${prior} Tick it to confirm it may be erased.`);
+    }
+  }
+  return { name, disks };
+}
+
+/** At most one usage sample per pool in this long; the trend is in months. */
+const SAMPLE_EVERY_MS = 6 * 3600_000;
+
+/**
+ * Whose history a sample belongs to: the server's own id.
+ *
+ * Not the `c` parameter as sent. A browser on the default server sends none,
+ * and the watcher — which samples whether or not anybody is looking — knows
+ * the server only by its id, so the two would have kept separate histories of
+ * the same pool.
+ */
+const usageScope = (url: URL): string => store.get(url.searchParams.get("c"))?.id ?? "default";
 
 /** Pools and datasets: what there is, making more of it, and taking it away. */
 
@@ -11,18 +96,33 @@ export async function handleStorageRoutes(ctx: NasRouteContext): Promise<boolean
   /* --- pools --- */
   if (path === "/api/pools") {
     if (method === "GET") {
-      json(res, 200, (await nas.call<PoolRow[]>("pool.query")).map(summarisePool));
+      const pools = await nas.call<PoolRow[]>("pool.query");
+      // Remember how full each pool is, so there is a trend to read later.
+      // Never a reason for the list itself to fail.
+      try {
+        const scope = usageScope(url);
+        for (const p of pools) recordUsage(`${scope}:${p.name}`, p.allocated, p.size, Date.now(), SAMPLE_EVERY_MS);
+      } catch (e) {
+        console.error(`[forecast] could not record pool usage: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      json(res, 200, pools.map(summarisePool));
       return true;
     }
     if (method === "POST") {
       const b = await bodyOf(req);
-      const disks = (b.disks as string[]) ?? [];
-      if (!disks.length) throw new Error("Select at least one disk.");
+      // Checked against the NAS's own list, not the browser's: the drives must
+      // still be unused, the name typed back, and any drive that holds
+      // something acknowledged by name.
+      const details = await nas.call<{ unused?: UnusedDisk[] }>("disk.details");
+      const { name, disks } = checkPoolCreate(b, details.unused ?? []);
       const layout = String(b.layout ?? "STRIPE").toUpperCase();
+      if (!["STRIPE", "MIRROR", "RAIDZ1", "RAIDZ2", "RAIDZ3"].includes(layout)) {
+        throw new Error(`"${layout}" is not a layout this console builds.`);
+      }
       json(res, 200, {
         jobId: await nas.startJob("pool.create", [
           {
-            name: str(b, "name"),
+            name,
             // One vdev of the requested type. Mixed-width topologies are a real
             // need but not one a form can express safely, so they stay in the
             // TrueNAS UI rather than being half-supported here.
@@ -38,21 +138,48 @@ export async function handleStorageRoutes(ctx: NasRouteContext): Promise<boolean
   // What to build from the drives not in any pool, in words a first-time
   // owner can weigh: space, and how many drives may die.
   if (path === "/api/pools/layouts" && method === "GET") {
-    const details = await nas.call<{ unused?: Array<{ name: string; size: number; type?: string }> }>("disk.details");
-    const free = (details.unused ?? []).map((d) => ({ name: d.name, size: d.size, type: d.type }));
+    const details = await nas.call<{ unused?: UnusedDisk[] }>("disk.details");
+    const free = (details.unused ?? []).map((d) => ({
+      name: d.name,
+      size: d.size,
+      type: d.type,
+      model: d.model ?? null,
+      serial: d.serial ?? null,
+      // What building a pool over this drive would erase, or null.
+      previous: previousContents(d),
+    }));
     json(res, 200, { drives: free, options: recommendLayouts(free) });
+    return true;
+  }
+
+  // How fast each pool is filling, and when it runs out at that rate.
+  if (path === "/api/storage/forecast" && method === "GET") {
+    const scope = usageScope(url);
+    const pools = await nas.call<PoolRow[]>("pool.query");
+    json(
+      res,
+      200,
+      pools.map((p) => ({
+        pool: p.name,
+        size: p.size,
+        used: p.allocated,
+        ...forecast(history(`${scope}:${p.name}`), p.size, Date.now()),
+      })),
+    );
     return true;
   }
 
   const poolScrub = /^\/api\/pools\/([^/]+)\/scrub$/.exec(path);
   if (poolScrub && method === "POST") {
-    json(res, 200, { jobId: await nas.startJob("pool.scrub", [await poolIdOf(nas, poolScrub[1]), "START"]) });
+    json(res, 200, {
+      jobId: await nas.startJob("pool.scrub", [await poolIdOf(nas, nameFromPath(poolScrub[1])), "START"]),
+    });
     return true;
   }
 
   const poolMatch = /^\/api\/pools\/([^/]+)$/.exec(path);
   if (poolMatch && method === "DELETE") {
-    const name = poolMatch[1];
+    const name = nameFromPath(poolMatch[1]);
     const b = await bodyOf(req);
     confirmed(b, name);
     json(res, 200, {
@@ -62,7 +189,11 @@ export async function handleStorageRoutes(ctx: NasRouteContext): Promise<boolean
           // destroy=false keeps the data and merely detaches the pool, which is
           // recoverable by importing it again. Wiping is opt-in and separate.
           destroy: b.destroy === true,
-          cascade: true,
+          // cascade removes the shares and scheduled tasks that point at the
+          // pool, and importing the pool again does not bring them back. It
+          // used to be always on beside a promise that this was recoverable;
+          // it is now the caller's explicit choice.
+          cascade: b.cascade === true,
           restart_services: true,
         },
       ]),
@@ -153,7 +284,8 @@ export async function handleStorageRoutes(ctx: NasRouteContext): Promise<boolean
       if (!id) throw new Error("Which dataset?");
       const b = await bodyOf(req);
       const patch: Record<string, unknown> = {};
-      if (optStr(b, "comments") !== undefined) patch.comments = optStr(b, "comments") ?? "";
+      // An empty comment is a comment being cleared, not one left alone.
+      if (typeof b.comments === "string") patch.comments = b.comments.trim();
       if (optStr(b, "compression")) patch.compression = optStr(b, "compression");
       if (b.quota !== undefined) patch.quota = b.quota === null ? 0 : Number(b.quota);
       json(res, 200, await nas.call("pool.dataset.update", [id, patch]));

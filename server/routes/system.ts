@@ -208,12 +208,23 @@ export async function handleSystemRoutes(ctx: NasRouteContext): Promise<boolean>
 
   if (path === "/api/update/apply" && method === "POST") {
     const b = await bodyOf(req);
-    // Naming the version is the confirmation. Applying an update reboots the
-    // NAS and every service on it; a bare button press is too little ceremony.
-    // Both halves came from the request, so an empty body confirmed itself:
-    // "" matched "". The version has to be said, and it has to be typed back.
-    confirmed(b, str(b, "version"));
-    json(res, 200, { jobId: await nas.startJob("update.update", [{ reboot: b.reboot === true }]) });
+    // Naming the version is the confirmation, and the version is the one the
+    // NAS is offering — asked for here, not taken from the request. Comparing
+    // two fields of the same request let anything confirm itself.
+    const offer = await nas.call<{ status?: string; version?: string }>("update.check_available", [], 45_000);
+    if (offer?.status !== "AVAILABLE" || !offer.version) {
+      throw new Error("The NAS is not offering an update right now. Check again before installing.");
+    }
+    confirmed(b, String(offer.version));
+    // Installing without restarting leaves the NAS on the old version with
+    // the new one waiting, which is a state to choose, not to fall into: the
+    // restart happens unless the request says not to.
+    const reboot = b.reboot !== false;
+    json(res, 200, {
+      jobId: await nas.startJob("update.update", [{ reboot }]),
+      version: String(offer.version),
+      reboot,
+    });
     return true;
   }
 
@@ -231,11 +242,22 @@ export async function handleSystemRoutes(ctx: NasRouteContext): Promise<boolean>
       return true;
 
     case "/api/shares": {
-      const [smb, nfs] = await Promise.all([
+      const [smb, nfs, sys] = await Promise.all([
         nas.call<Array<Record<string, unknown>>>("sharing.smb.query"),
         nas.call<Array<Record<string, unknown>>>("sharing.nfs.query"),
+        nas.call<{ hostname?: string }>("system.info").catch(() => ({ hostname: "" })),
       ]);
+      // Where the NAS is, for the "connect to it like this" hints. The page's
+      // own hostname is the console's, which is a different machine as often
+      // as not.
+      let address = "";
+      try {
+        address = new URL(store.get(url.searchParams.get("c"))?.url ?? "").hostname;
+      } catch {
+        /* no usable address; the hostname alone will have to do */
+      }
       json(res, 200, {
+        nas: { hostname: String(sys.hostname ?? ""), address },
         smb: smb.map((s) => ({
           id: s.id,
           name: s.name,
@@ -243,6 +265,7 @@ export async function handleSystemRoutes(ctx: NasRouteContext): Promise<boolean>
           enabled: s.enabled,
           comment: s.comment,
           purpose: s.purpose,
+          timeMachine: s.purpose === "TIMEMACHINE_SHARE" || s.timemachine === true,
           readOnly: s.ro === true,
         })),
         // id, because without it an export can be listed but not removed —
@@ -327,7 +350,7 @@ export async function handleSystemRoutes(ctx: NasRouteContext): Promise<boolean>
 
   const alertDismiss = /^\/api\/alerts\/([^/]+)\/dismiss$/.exec(path);
   if (alertDismiss && method === "POST") {
-    await nas.call("alert.dismiss", [alertDismiss[1]]);
+    await nas.call("alert.dismiss", [decodeURIComponent(alertDismiss[1])]);
     json(res, 200, { ok: true });
     return true;
   }

@@ -2,7 +2,7 @@ import * as store from "../store.js";
 import type { TrueNas } from "../truenas.js";
 import { bodyOf, confirmed, HttpError, json, optStr, str } from "../http.js";
 import { appTitle, isCustomApp } from "../apps.js";
-import { catalogIconIndex, hostOf, iconFor, portLinks } from "../app-links.js";
+import { catalogIconIndex, hostOf, iconFor, portLinks, safePortals } from "../app-links.js";
 import { appDetail } from "../catalog-detail.js";
 import type { AppRow } from "../nas-shapes.js";
 import type { NasRouteContext } from "./context.js";
@@ -14,7 +14,43 @@ import { expectAppChange } from "../monitors.js";
  * delete, and the credentials an app generated and never showed again.
  */
 
-const APP_ACTIONS: Record<string, string> = { start: "app.start", stop: "app.stop", restart: "app.redeploy" };
+/**
+ * An app's name, out of the URL.
+ *
+ * The browser percent-encodes it and nothing here decoded it, so a name with
+ * anything encodable in it was looked up under its encoded spelling and never
+ * found. Decoded, then held to the characters an app name can have, since it
+ * goes on into NAS calls.
+ */
+export function appNameOf(raw: string): string {
+  let name: string;
+  try {
+    name = decodeURIComponent(raw);
+  } catch {
+    throw new Error("That is not an app name.");
+  }
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$/.test(name)) throw new Error("That is not an app name.");
+  return name;
+}
+
+/** Start a NAS method that is a job on current versions and a plain call on older ones. */
+async function begin(nas: TrueNas, method: string, params: unknown[]): Promise<number | null> {
+  const id = await nas.call<unknown>(method, params, 30_000);
+  return typeof id === "number" ? id : null;
+}
+
+/** Wait for a job to end, and throw what it failed with. */
+async function finish(nas: TrueNas, id: number, what: string, budgetMs: number): Promise<void> {
+  const deadline = Date.now() + budgetMs;
+  for (;;) {
+    const status = await nas.jobStatus(id);
+    if (status.state === "SUCCESS") return;
+    if (status.state === "FAILED" || status.state === "ABORTED") throw new Error(status.error ?? `${what} failed.`);
+    if (Date.now() > deadline)
+      throw new Error(`${what} is taking too long. Check the app in a minute before trying again.`);
+    await new Promise((r) => setTimeout(r, 500));
+  }
+}
 
 export async function handleAppRoutes(ctx: NasRouteContext): Promise<boolean> {
   const { path, method, url, req, res, nas } = ctx;
@@ -22,29 +58,47 @@ export async function handleAppRoutes(ctx: NasRouteContext): Promise<boolean> {
   /* --- apps --- */
   const appAction = /^\/api\/apps\/([^/]+)\/(start|stop|restart|upgrade)$/.exec(path);
   if (appAction && method === "POST") {
-    const [, name, action] = appAction;
+    const name = appNameOf(appAction[1]);
+    const action = appAction[2];
     // The watcher reports an app that stops running. This one is about to,
     // because somebody here asked.
-    if (action !== "start") expecting(url, name);
+    // A plain Stop is meant to stay stopped: that one is never reported. A
+    // restart or an update is expected back, and is reported if it is not.
+    if (action !== "start") expecting(url, name, action === "stop");
     if (action === "upgrade") {
       json(res, 200, { jobId: await nas.startJob("app.upgrade", [name, {}]) });
       return true;
     }
-    await nas.call(APP_ACTIONS[action], [name]);
-    json(res, 200, { ok: true });
+    /*
+     * Start, stop and restart are jobs, and are answered with the job.
+     *
+     * They used to be answered "ok" the moment the NAS accepted the request,
+     * so an app that then failed to start — a port already taken, an image
+     * that would not pull — looked as if it had worked.
+     *
+     * Restart is a stop and then a start. It was `app.redeploy`, which
+     * re-renders the app and pulls its images: a different operation, and not
+     * one to run because somebody wanted a hung container kicked.
+     */
+    if (action === "restart") {
+      const stopping = await begin(nas, "app.stop", [name]);
+      if (stopping !== null) await finish(nas, stopping, `Stopping ${name}`, 120_000);
+    }
+    const jobId = await begin(nas, action === "stop" ? "app.stop" : "app.start", [name]);
+    json(res, 200, { ok: true, jobId });
     return true;
   }
 
   // For the logs and shell buttons: which container to point them at.
   const appContainers = /^\/api\/apps\/([^/]+)\/containers$/.exec(path);
   if (appContainers && method === "GET") {
-    json(res, 200, await containersOf(nas, appContainers[1]));
+    json(res, 200, await containersOf(nas, appNameOf(appContainers[1])));
     return true;
   }
 
   const appDelete = /^\/api\/apps\/([^/]+)$/.exec(path);
   if (appDelete && method === "DELETE") {
-    const name = appDelete[1];
+    const name = appNameOf(appDelete[1]);
     confirmed(await bodyOf(req), name);
     json(res, 200, { jobId: await nas.startJob("app.delete", [name, { remove_ix_volumes: false }]) });
     return true;
@@ -52,7 +106,7 @@ export async function handleAppRoutes(ctx: NasRouteContext): Promise<boolean> {
 
   const appConfig = /^\/api\/apps\/([^/]+)\/config$/.exec(path);
   if (appConfig) {
-    const name = appConfig[1];
+    const name = appNameOf(appConfig[1]);
     if (method === "GET") {
       // An app's configuration is where its passwords live — the Passwords
       // panel is built from this very response — so it is not a viewer's read.
@@ -84,7 +138,7 @@ export async function handleAppRoutes(ctx: NasRouteContext): Promise<boolean> {
         title: appTitle(name, row.metadata?.title),
         version: row.human_version || row.version,
         custom,
-        portals: row.portals ?? {},
+        portals: safePortals(row.portals),
         values,
         schema,
         credentials: credentialsIn(values),
@@ -134,10 +188,16 @@ export async function handleAppRoutes(ctx: NasRouteContext): Promise<boolean> {
       const cats = (a.categories as string[]) ?? [];
       return (!q || hay.includes(q)) && (!category || cats.includes(category));
     });
+    // A page at a time, and said so: `total` is how many match, `apps` is the
+    // page, `offset` where it starts. The list used to stop at 120 under a
+    // heading that counted all of them.
+    const limit = Math.min(240, Math.max(1, Number(url.searchParams.get("limit")) || 120));
+    const offset = Math.max(0, Number(url.searchParams.get("offset")) || 0);
     json(res, 200, {
       categories: await nas.call<string[]>("app.categories").catch(() => []),
       total: filtered.length,
-      apps: filtered.slice(0, 120),
+      offset,
+      apps: filtered.slice(offset, offset + limit),
     });
     return true;
   }
@@ -214,7 +274,7 @@ export async function handleAppRoutes(ctx: NasRouteContext): Promise<boolean> {
           // several of these are databases, and a link labelled Open that
           // leads to Redis is a worse answer than a bare port number.
           links,
-          portals: a.portals ?? {},
+          portals: safePortals(a.portals),
         };
       }),
     );
@@ -299,7 +359,7 @@ function credentialsIn(values: unknown): Array<{ path: string; key: string; valu
   // per distinct credential.
   const seen = new Set<string>();
   return out.filter((c) => {
-    const k = `${c.key} ${c.value}`;
+    const k = `${c.key}\u0000${c.value}`;
     if (seen.has(k)) return false;
     seen.add(k);
     return true;
@@ -307,7 +367,7 @@ function credentialsIn(values: unknown): Array<{ path: string; key: string; valu
 }
 
 /** Tell the watcher that the app named is about to change state on purpose. */
-function expecting(url: URL, app: string): void {
+function expecting(url: URL, app: string, stays = false): void {
   const conn = store.get(url.searchParams.get("c"));
-  if (conn) expectAppChange(conn.id, app);
+  if (conn) expectAppChange(conn.id, app, Date.now(), stays);
 }

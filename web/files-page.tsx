@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { bytes, post, rate, searchFiles, type SearchHit, uploadFile, useResource, withConn } from "./api";
+import { bytes, get, post, rate, searchFiles, type SearchHit, uploadFile, useResource, withConn } from "./api";
 import { Card, Empty, ErrorBanner, Loading } from "./components";
 import { DangerConfirm, Field, Input, JobProgress, Modal, useSubmit } from "./ui";
 import { PermissionsModal } from "./permissions";
@@ -78,22 +78,139 @@ function RenameEntry({ entry, onClose, onDone }: { entry: Entry; onClose: () => 
   );
 }
 
+/**
+ * Choose where something goes.
+ *
+ * Dragging onto a folder only reaches folders that are on screen, and only
+ * with a mouse. This walks to any folder, with buttons.
+ */
+function MoveEntry({ entry, onClose, onMove }: { entry: Entry; onClose: () => void; onMove: (to: string) => void }) {
+  const home = entry.path.split("/").slice(0, -1).join("/") || "/mnt";
+  const [dir, setDir] = useState(home);
+  const { data, error, loading } = useResource<{ parent: string | null; entries: Entry[] }>(
+    `/api/files?path=${encodeURIComponent(dir)}`,
+    0,
+  );
+  const folders = (data?.entries ?? []).filter((e) => e.type === "DIRECTORY" && e.kind !== "bin");
+  // Not into itself, not into its own inside, and not to where it already is.
+  const allowed = dir !== home && dir !== "/mnt" && dir !== entry.path && !dir.startsWith(`${entry.path}/`);
+
+  return (
+    <Modal
+      title={`Move ${entry.name}`}
+      subtitle={`Into ${dir}`}
+      onClose={onClose}
+      footer={
+        <>
+          <button className="btn" onClick={onClose}>
+            Cancel
+          </button>
+          <button className="btn primary" disabled={!allowed} onClick={() => onMove(dir)}>
+            Move here
+          </button>
+        </>
+      }
+    >
+      {error && <ErrorBanner>{error}</ErrorBanner>}
+      <div style={{ maxHeight: "46vh", overflowY: "auto", marginBottom: 12 }}>
+        {data?.parent && (
+          <button className="search-hit" onClick={() => setDir(data.parent!)}>
+            <span className="search-hit-name">↑ Up</span>
+            <span className="search-hit-dir mono">{data.parent}</span>
+          </button>
+        )}
+        {loading && !data && <Loading rows={3} />}
+        {folders.map((f) => (
+          <button
+            key={f.path}
+            className="search-hit"
+            disabled={f.path === entry.path}
+            onClick={() => setDir(f.path)}
+            title={f.path}
+          >
+            <span className="search-hit-name">{f.name}</span>
+            <span className="search-hit-dir mono">{f.isMountpoint ? "dataset" : "folder"}</span>
+          </button>
+        ))}
+        {data && !folders.length && <Empty>No folders in here.</Empty>}
+      </div>
+      <p className="modal-text">
+        Nothing with the same name is ever replaced — the move is refused instead. Into another dataset it is a copy,
+        which takes as long as the item is large.
+      </p>
+    </Modal>
+  );
+}
+
 type SortKey = "name" | "size" | "kind";
 
 interface UploadJob {
   id: number;
   name: string;
+  /** The folder it is going into — the one open when it was dropped, not the one open now. */
+  dir: string;
   total: number;
   sent: number;
-  state: "sending" | "done" | "failed" | "cancelled";
-  /** For the rate: bytes alone cannot say whether this is going to take all night. */
-  startedAt: number;
+  state: "queued" | "sending" | "done" | "failed" | "cancelled";
+  /** Bytes a second, measured as it goes: bytes alone cannot say whether this will take all night. */
+  speed: number;
   error?: string;
   handle?: { abort: () => void };
 }
 
+/** One file waiting its turn. */
+interface Queued {
+  id: number;
+  file: File;
+  dir: string;
+  /** Replace what is there. Said to the server, which otherwise refuses. */
+  overwrite: boolean;
+}
+
+interface Failure {
+  path: string;
+  error: string;
+}
+
+/** What a delete or a move answers with: what is done, and — if it is still going — how to ask. */
+interface OpAnswer {
+  failed: Failure[];
+  pending?: string;
+  total?: number;
+}
+
+/**
+ * Wait for a delete or a move that outlived the request that started it.
+ *
+ * The server answers after a few seconds whatever happens, because a copy
+ * between datasets can take an hour and a request cannot. If the work is not
+ * over it says so, and this asks until it is.
+ */
+async function finished(
+  first: OpAnswer & { moved?: string[]; binned?: string[] },
+  onProgress: (done: number, total: number) => void,
+): Promise<Failure[]> {
+  if (!first.pending) return first.failed;
+  for (;;) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const op = await get<{ total: number; done: string[]; failed: Failure[]; finished: boolean }>(
+      `/api/files/ops?id=${encodeURIComponent(first.pending)}`,
+    );
+    onProgress(op.done.length + op.failed.length, op.total);
+    if (op.finished) return op.failed;
+  }
+}
+
+/** An XMLHttpRequest that adds `overwrite=1` to where it is sent. */
+function overwriting(): XMLHttpRequest {
+  const xhr = new XMLHttpRequest();
+  const open = xhr.open.bind(xhr) as (method: string, url: string) => void;
+  xhr.open = ((method: string, url: string) => open(method, `${url}&overwrite=1`)) as typeof xhr.open;
+  return xhr;
+}
+
 export function FilesPage() {
-  const [path, setPath] = useState("/mnt");
+  const [path, setPathOnly] = useState("/mnt");
   const { data, error, loading, reload } = useResource<{
     path: string;
     parent: string | null;
@@ -115,18 +232,48 @@ export function FilesPage() {
   const [sharing, setSharing] = useState<string | null>(null);
   const [permJobs, setPermJobs] = useState<Array<{ id: number; label: string }>>([]);
   const [dragOver, setDragOver] = useState<string | null>(null);
-  const [moving, setMoving] = useState(false);
+  const [moving, setMoving] = useState<string | null>(null);
   const [moveError, setMoveError] = useState<string | null>(null);
+  const [movingEntry, setMovingEntry] = useState<Entry | null>(null);
   const [jobs, setJobs] = useState<UploadJob[]>([]);
   const [uploadOver, setUploadOver] = useState(false);
-  const [clash, setClash] = useState<{ files: File[]; names: string[] } | null>(null);
+  const [clash, setClash] = useState<{ files: File[]; names: string[]; dir: string; present: string[] } | null>(null);
   const nextJobId = useRef(1);
+  const queue = useRef<Queued[]>([]);
+  const pumping = useRef(false);
+  const picker = useRef<HTMLInputElement>(null);
   const [hits, setHits] = useState<SearchHit[] | null>(null);
   const [searching, setSearching] = useState(false);
-  const [truncated, setTruncated] = useState(false);
+  const [cut, setCut] = useState<"time" | "count" | null>(null);
   const stopRef = useRef<null | (() => void)>(null);
 
   const canMove = data?.canMove ?? false;
+
+  /**
+   * Move things into a folder, by whichever way it was asked for.
+   *
+   * Dragging is one way; the Move button is the other, for a keyboard and for
+   * a touch screen, neither of which can drag.
+   */
+  async function moveItems(from: string[], targetDir: string) {
+    if (!from.length) return;
+    setMoving("Moving…");
+    setMoveError(null);
+    try {
+      const r = await post<OpAnswer & { moved: string[] }>("/api/files/move", { from, to: targetDir });
+      // Still going: between datasets a move is a copy of every byte.
+      if (r.pending) setMoving("Moving — this is a copy between datasets, and it carries on if you leave this page.");
+      const failed = await finished(r, (done, total) => total > 1 && setMoving(`Moving… ${done} of ${total}`));
+      if (failed.length) {
+        setMoveError(failed.map((f) => `${f.path.split("/").pop()}: ${f.error}`).join(" · "));
+      }
+      await reload();
+    } catch (e) {
+      setMoveError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setMoving(null);
+    }
+  }
 
   /**
    * Drop something onto a folder.
@@ -135,7 +282,7 @@ export function FilesPage() {
    * state, so a drag that starts in this window and ends somewhere else simply
    * does nothing instead of moving a file on a stale selection.
    */
-  async function drop(targetDir: string, ev: React.DragEvent) {
+  function drop(targetDir: string, ev: React.DragEvent) {
     ev.preventDefault();
     setDragOver(null);
     let from: string[] = [];
@@ -144,23 +291,7 @@ export function FilesPage() {
     } catch {
       return;
     }
-    if (!from.length) return;
-    setMoving(true);
-    setMoveError(null);
-    try {
-      const r = await post<{ moved: string[]; failed: Array<{ path: string; error: string }> }>("/api/files/move", {
-        from,
-        to: targetDir,
-      });
-      if (r.failed.length) {
-        setMoveError(r.failed.map((f) => `${f.path.split("/").pop()}: ${f.error}`).join(" · "));
-      }
-      await reload();
-    } catch (e) {
-      setMoveError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setMoving(false);
-    }
+    void moveItems(from, targetDir);
   }
 
   const dragProps = (e: Entry) =>
@@ -188,13 +319,15 @@ export function FilesPage() {
   function startSearch(root: string) {
     stopRef.current?.();
     setHits([]);
-    setTruncated(false);
+    setCut(null);
     setSearching(true);
     stopRef.current = searchFiles(root, filter.trim(), {
       hit: (h) => setHits((prev) => [...(prev ?? []), h]),
       done: (r) => {
         setSearching(false);
-        setTruncated(r.truncated);
+        // Why it stopped short, when it did. Older servers only say that it did.
+        const why = (r as { cut?: "time" | "count" | null }).cut;
+        setCut(why ?? (r.truncated ? "count" : null));
       },
       failed: (message) => {
         setSearching(false);
@@ -215,9 +348,19 @@ export function FilesPage() {
    *
    * Without this, walking into a folder leaves the previous search's results
    * on screen over a different directory, and the stream keeps running against
-   * a root nobody is looking at any more.
+   * a root nobody is looking at any more. Every way of changing folder goes
+   * through here.
    */
-  useEffect(() => clearSearch, [path]);
+  function setPath(next: string) {
+    clearSearch();
+    setPathOnly(next);
+  }
+
+  // And when the page itself goes: a search nobody can see should stop.
+  useEffect(() => () => stopRef.current?.(), []);
+
+  const patch = (id: number, change: Partial<UploadJob>) =>
+    setJobs((j) => j.map((x) => (x.id === id ? { ...x, ...change } : x)));
 
   /**
    * Upload one file at a time.
@@ -225,41 +368,110 @@ export function FilesPage() {
    * Serial rather than parallel: a NAS write is disk-bound, so six at once
    * finish no sooner in total and make every individual bar crawl. One at a
    * time also means Cancel stops the thing the operator is looking at.
+   *
+   * One queue for the page, not one per drop. A second drop while the first
+   * was still going used to start a second loop beside it, and the two then
+   * ran in parallel after all.
    */
-  async function runQueue(files: File[]) {
-    for (const file of files) {
-      const id = nextJobId.current++;
-      setJobs((j) => [
-        ...j,
-        { id, name: file.name, total: file.size, sent: 0, state: "sending", startedAt: Date.now() },
-      ]);
-      const handle = uploadFile(path, file, (sent, total) =>
-        setJobs((j) => j.map((x) => (x.id === id ? { ...x, sent, total } : x))),
-      );
-      setJobs((j) => j.map((x) => (x.id === id ? { ...x, handle } : x)));
-      try {
-        await handle.promise;
-        setJobs((j) => j.map((x) => (x.id === id ? { ...x, state: "done", sent: x.total } : x)));
-      } catch (e) {
-        const message = e instanceof Error ? e.message : String(e);
-        setJobs((j) =>
-          j.map((x) =>
-            x.id === id ? { ...x, state: /cancel/i.test(message) ? "cancelled" : "failed", error: message } : x,
-          ),
+  async function pump() {
+    if (pumping.current) return;
+    pumping.current = true;
+    const touched = new Set<string>();
+    try {
+      for (let next = queue.current.shift(); next; next = queue.current.shift()) {
+        const { id, file, dir, overwrite } = next;
+        const started = Date.now();
+        const handle = uploadFile(
+          dir,
+          file,
+          (sent, total) => patch(id, { sent, total, speed: sent / Math.max(0.5, (Date.now() - started) / 1000) }),
+          overwrite ? overwriting : undefined,
         );
+        patch(id, { state: "sending", handle });
+        touched.add(dir);
+        try {
+          await handle.promise;
+          patch(id, { state: "done", sent: file.size, handle: undefined });
+        } catch (e) {
+          const message = e instanceof Error ? e.message : String(e);
+          patch(id, { state: /cancel/i.test(message) ? "cancelled" : "failed", error: message, handle: undefined });
+        }
       }
+    } finally {
+      pumping.current = false;
     }
     await reload();
   }
 
-  /** Ask before any bytes move, rather than after. */
-  function begin(files: File[]) {
+  function enqueue(files: File[], dir: string, replace: Set<string>) {
+    const added = files.map((file) => ({ id: nextJobId.current++, file, dir, overwrite: replace.has(file.name) }));
+    queue.current.push(...added);
+    setJobs((j) => [
+      ...j,
+      ...added.map((a) => ({
+        id: a.id,
+        name: a.file.name,
+        dir,
+        total: a.file.size,
+        sent: 0,
+        speed: 0,
+        state: "queued" as const,
+      })),
+    ]);
+    void pump();
+  }
+
+  /** Stop one upload: the one in flight is aborted, one still waiting is taken out of the line. */
+  function cancel(job: UploadJob) {
+    if (job.state === "sending") {
+      job.handle?.abort();
+      return;
+    }
+    queue.current = queue.current.filter((q) => q.id !== job.id);
+    patch(job.id, { state: "cancelled", error: "Cancelled before it started." });
+  }
+
+  const uploading = jobs.some((j) => j.state === "sending" || j.state === "queued");
+
+  /*
+   * Closing the tab ends an upload, and nothing said so: the bar was simply
+   * gone, with part of a file on the NAS. The browser's own "leave this
+   * page?" is the only thing a page is allowed to put in the way.
+   */
+  useEffect(() => {
+    if (!uploading) return;
+    const warn = (ev: BeforeUnloadEvent) => {
+      ev.preventDefault();
+      ev.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [uploading]);
+
+  /**
+   * Ask before any bytes move, rather than after.
+   *
+   * Against the folder as it is now. The listing on screen was loaded when
+   * the folder was opened, and a file that arrived since — over a share, from
+   * an upload a minute ago — was not in it; what is already waiting in the
+   * queue for this folder counts too.
+   */
+  async function begin(files: File[]) {
+    const dir = path;
+    let present = (data?.entries ?? []).map((e) => e.name);
+    try {
+      const fresh = await get<{ entries: Entry[] }>(`/api/files?path=${encodeURIComponent(dir)}`);
+      present = fresh.entries.map((e) => e.name);
+    } catch {
+      /* The listing on screen will have to do; the server checks again anyway. */
+    }
+    present = [...present, ...queue.current.filter((q) => q.dir === dir).map((q) => q.file.name)];
     const names = clashingNames(
       files.map((f) => f.name),
-      (data?.entries ?? []).map((e) => e.name),
+      present,
     );
-    if (names.length) setClash({ files, names });
-    else void runQueue(files);
+    if (names.length) setClash({ files, names, dir, present });
+    else enqueue(files, dir, new Set());
   }
 
   /** Replace, keep both, or skip — applied to every clashing file in the drop. */
@@ -270,13 +482,13 @@ export function FilesPage() {
     if (how === "skip") {
       files = files.filter((f) => !clashed.has(f.name));
     } else if (how === "both") {
-      const taken = new Set((data?.entries ?? []).map((e) => e.name));
+      const taken = new Set(clash.present);
       files = files.map((f) =>
         clashed.has(f.name) ? new File([f], nextFreeName(f.name, taken), { type: f.type }) : f,
       );
     }
     setClash(null);
-    if (files.length) void runQueue(files);
+    if (files.length) enqueue(files, clash.dir, how === "replace" ? clashed : new Set());
   }
 
   /*
@@ -305,7 +517,7 @@ export function FilesPage() {
       const folders = dropped.filter((f) => !f.type && f.size === 0);
       if (folders.length) setMoveError("Dropping a folder is not supported yet — drop the files inside it.");
       const usable = dropped.filter((f) => !folders.includes(f));
-      if (usable.length) begin(usable);
+      if (usable.length) void begin(usable);
     },
   };
 
@@ -319,7 +531,7 @@ export function FilesPage() {
             setDragOver(dir);
           },
           onDragLeave: () => setDragOver((d) => (d === dir ? null : d)),
-          onDrop: (ev: React.DragEvent) => void drop(dir, ev),
+          onDrop: (ev: React.DragEvent) => drop(dir, ev),
         }
       : {};
 
@@ -373,6 +585,15 @@ export function FilesPage() {
     await reload();
   });
 
+  /* The bin opens its own view rather than the tree of timestamped mirror
+     folders it is made of; a folder is walked into; a file is previewed if
+     the browser can show it. */
+  function openEntry(e: Entry) {
+    if (e.kind === "bin") setShowBin(true);
+    else if (e.type === "DIRECTORY") setPath(e.path);
+    else if (e.kind !== "other") setPreview(e);
+  }
+
   const folders = rows.filter((e) => e.type === "DIRECTORY").length;
   const files = rows.length - folders;
   const heading = (key: SortKey, label: string) => (
@@ -416,23 +637,26 @@ export function FilesPage() {
               {gallery ? "List" : `Gallery (${images.length})`}
             </button>
           )}
-          {/* A label rather than a button: the file input has to be the thing
-              clicked, and a hidden input inside a label is how that is done
-              without the browser's own unstyleable control. */}
-          <label className="btn" style={{ flex: "none", padding: "8px 16px", cursor: "pointer" }}>
+          {/* A real button, so it can be reached and pressed from a keyboard.
+              It used to be a label around a hidden input, which a mouse could
+              click and the Tab key could not find. */}
+          <button className="btn" style={{ flex: "none", padding: "8px 16px" }} onClick={() => picker.current?.click()}>
             Upload
-            <input
-              type="file"
-              multiple
-              style={{ display: "none" }}
-              onChange={(e) => {
-                if (e.target.files?.length) begin(Array.from(e.target.files));
-                // So the same file can be picked twice running: without this
-                // the change event does not fire the second time.
-                e.target.value = "";
-              }}
-            />
-          </label>
+          </button>
+          <input
+            ref={picker}
+            type="file"
+            multiple
+            hidden
+            tabIndex={-1}
+            aria-hidden="true"
+            onChange={(e) => {
+              if (e.target.files?.length) void begin(Array.from(e.target.files));
+              // So the same file can be picked twice running: without this
+              // the change event does not fire the second time.
+              e.target.value = "";
+            }}
+          />
           <button
             className="btn primary"
             style={{ flex: "none", padding: "8px 16px" }}
@@ -449,8 +673,8 @@ export function FilesPage() {
       {error && <ErrorBanner>{error}</ErrorBanner>}
       {moveError && <ErrorBanner>{moveError}</ErrorBanner>}
       {moving && (
-        <div className="job" style={{ marginBottom: 14 }}>
-          <span className="job-label">Moving…</span>
+        <div className="job" style={{ marginBottom: 14 }} role="status">
+          <span className="job-label">{moving}</span>
         </div>
       )}
 
@@ -491,7 +715,10 @@ export function FilesPage() {
                 {/* A capped search that says nothing looks like a finished one,
                   and "there are no more" is a different fact from "I stopped
                   looking". */}
-                {truncated && <span className="muted">stopped at 500 — narrow the search</span>}
+                {cut === "count" && <span className="muted">stopped at 500 results — narrow the search</span>}
+                {cut === "time" && (
+                  <span className="muted">stopped after a minute, before everything was looked at — narrow it</span>
+                )}
                 <span style={{ marginLeft: "auto" }}>
                   {searching ? (
                     <button
@@ -565,15 +792,28 @@ export function FilesPage() {
                 const isBin = e.kind === "bin";
                 const dir = e.type === "DIRECTORY";
                 const canOpen = !dir && e.kind !== "other";
+                const opens = isBin || dir || canOpen;
                 return (
                   <div
                     key={e.path}
                     className={`file-row ${dir || canOpen ? "dir" : ""} ${isBin ? "bin-row" : ""} ${dragOver === e.path ? "drop-on" : ""}`}
-                    /* The bin opens its own view rather than the tree of
-                     timestamped mirror folders it is made of. */
-                    onClick={() =>
-                      isBin ? setShowBin(true) : dir ? setPath(e.path) : canOpen ? setPreview(e) : undefined
-                    }
+                    onClick={() => openEntry(e)}
+                    /* Reachable and openable without a mouse. Only when the
+                       row itself has the focus: Enter on one of its buttons
+                       is that button's, not the row's. */
+                    {...(opens
+                      ? {
+                          role: "button",
+                          tabIndex: 0,
+                          "aria-label": isBin ? "Recycle bin" : `Open ${e.name}`,
+                          onKeyDown: (ev: React.KeyboardEvent) => {
+                            if (ev.target !== ev.currentTarget) return;
+                            if (ev.key !== "Enter" && ev.key !== " ") return;
+                            ev.preventDefault();
+                            openEntry(e);
+                          },
+                        }
+                      : {})}
                     {...(isBin ? {} : dragProps(e))}
                     {...(dir && !isBin ? dropProps(e.path) : {})}
                   >
@@ -620,6 +860,19 @@ export function FilesPage() {
                         Rename
                       </button>
                     )}
+                    {canMove && !isBin && (
+                      <button
+                        className="btn"
+                        style={{ flex: "none", padding: "3px 9px", fontSize: 12 }}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          setMovingEntry(e);
+                        }}
+                        title="Move to another folder"
+                      >
+                        Move
+                      </button>
+                    )}
                     {canMove && (
                       <button
                         className="btn danger"
@@ -657,34 +910,40 @@ export function FilesPage() {
         </Card>
 
         {!!jobs.length && (
-          <div className="upload-tray">
+          <div className="upload-tray" role="status" aria-live="polite">
             <div className="upload-tray-head">
               <strong>
                 {jobs.filter((j) => j.state === "done").length} of {jobs.length} uploaded
               </strong>
-              <button className="link-btn" onClick={() => setJobs((j) => j.filter((x) => x.state === "sending"))}>
+              {uploading && (
+                <button className="link-btn" onClick={() => jobs.forEach(cancel)}>
+                  Cancel all
+                </button>
+              )}
+              <button
+                className="link-btn"
+                onClick={() => setJobs((j) => j.filter((x) => x.state === "sending" || x.state === "queued"))}
+              >
                 Clear finished
               </button>
             </div>
             {jobs.map((j) => (
               <div key={j.id} className={`upload-row ${j.state}`}>
-                <span className="upload-name" title={j.name}>
+                <span className="upload-name" title={`${j.dir}/${j.name}`}>
                   {j.name}
                 </span>
                 <span className="upload-size">
                   {bytes(j.sent)} / {bytes(j.total)}
                   {/* A size that changes is not the same as a speed. Without a
                     rate there is no way to tell a slow upload from a stuck one. */}
-                  {j.state === "sending" && j.sent > 0 && (
-                    <> · {rate(j.sent / Math.max(0.5, (Date.now() - j.startedAt) / 1000))}</>
-                  )}
+                  {j.state === "sending" && j.sent > 0 && <> · {rate(j.speed)}</>}
                 </span>
                 <div className="upload-bar">
                   <div style={{ width: `${j.total ? (j.sent / j.total) * 100 : 0}%` }} />
                 </div>
-                {j.state === "sending" ? (
-                  <button className="link-btn" onClick={() => j.handle?.abort()}>
-                    Cancel
+                {j.state === "sending" || j.state === "queued" ? (
+                  <button className="link-btn" onClick={() => cancel(j)}>
+                    {j.state === "queued" ? "Waiting — cancel" : "Cancel"}
                   </button>
                 ) : (
                   <span className="upload-state">{j.state === "done" ? "done" : (j.error ?? j.state)}</span>
@@ -752,10 +1011,11 @@ export function FilesPage() {
           verb="Delete"
           onCancel={() => setDeleting(null)}
           onConfirm={async () => {
-            const r = await post<{ binned: string[]; failed: Array<{ error: string }> }>("/api/files/recycle", {
+            const r = await post<OpAnswer & { binned: string[] }>("/api/files/recycle", {
               paths: [deleting.path],
             });
-            if (r.failed.length) throw new Error(r.failed[0].error);
+            const failed = await finished(r, () => undefined);
+            if (failed.length) throw new Error(failed[0].error);
             await reload();
           }}
           extra={
@@ -786,6 +1046,18 @@ export function FilesPage() {
             />
           ))}
         </div>
+      )}
+
+      {movingEntry && (
+        <MoveEntry
+          entry={movingEntry}
+          onClose={() => setMovingEntry(null)}
+          onMove={(to) => {
+            const from = movingEntry.path;
+            setMovingEntry(null);
+            void moveItems([from], to);
+          }}
+        />
       )}
 
       {renaming && (
@@ -896,7 +1168,9 @@ function Preview({
             ‹
           </button>
         )}
-        <PreviewBody entry={entry} src={src} />
+        {/* Keyed on the file, so the next one starts blank rather than
+            showing the last one's text until its own arrives. */}
+        <PreviewBody key={entry.path} entry={entry} src={src} />
         {next && (
           <button className="viewer-nav right" onClick={() => onNavigate(next)} aria-label="Next">
             ›
@@ -912,8 +1186,6 @@ function PreviewBody({ entry, src }: { entry: Entry; src: string }) {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    setText(null);
-    setError(null);
     if (entry.kind !== "text") return;
     let alive = true;
     fetch(src, { credentials: "same-origin" })
@@ -926,7 +1198,7 @@ function PreviewBody({ entry, src }: { entry: Entry; src: string }) {
     return () => {
       alive = false;
     };
-  }, [entry.path, entry.kind, src]);
+  }, [entry.kind, src]);
 
   if (entry.kind === "image") {
     return (
@@ -963,6 +1235,10 @@ function PreviewBody({ entry, src }: { entry: Entry; src: string }) {
   }
 
   if (entry.kind === "pdf") {
+    // No sandbox, on purpose: the browser's own PDF viewer does not start in
+    // a sandboxed frame, and this frame only ever holds a file the server
+    // sends as application/pdf — never a page.
+    // oxlint-disable-next-line react/iframe-missing-sandbox
     return <iframe className="viewer-doc" src={src} title={entry.name} />;
   }
 

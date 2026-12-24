@@ -1,9 +1,16 @@
 # EzNAS as a TrueNAS Custom App.
 #
 # TrueNAS SCALE 25.04 and later: Apps → Discover → Custom App → "Install via
-# YAML", paste this, change the one line marked below, save. TrueNAS pulls the
-# image, starts it, restarts it with the machine, and shows it under Apps.
-# Updating is Apps → EzNAS → Update, or re-saving with a newer tag.
+# YAML", paste this, change the lines marked CHANGE THIS, save. TrueNAS pulls
+# the image, starts it, restarts it with the machine, and shows it under Apps.
+#
+# Updating: the image below names one release, on purpose — "latest" would
+# change under you on a restart, with nothing saying it had. To update, edit
+# the app (Apps → EzNAS → Edit), change the version in the `image:` line to
+# the one on https://github.com/mexhi-byte/eznas/releases, and save. The
+# console tells you when there is a newer one, under Settings → App updates.
+# Do not run install.sh on a NAS where the console is installed this way; the
+# script refuses, because TrueNAS owns this container.
 #
 # Then open http://<nas>:8080. The console has created an admin account and
 # printed its password once in the app's log (Apps → EzNAS → Logs); it will
@@ -17,7 +24,7 @@
 #                    under Settings → Servers; the key is stored encrypted.
 services:
   eznas:
-    image: ghcr.io/mexhi-byte/eznas:latest
+    image: ghcr.io/mexhi-byte/eznas:1.2.0
     container_name: eznas
     restart: unless-stopped
     ports:
@@ -28,6 +35,10 @@ services:
       # what survives updates. Under /mnt, so a TrueNAS update cannot wipe it.
       - /mnt/tank/eznas/data:/data
     environment:
+      # CHANGE THIS to match: the folder above, without the trailing /data.
+      # The console's file browser refuses this folder to viewer accounts,
+      # because it holds the keys the console itself runs on.
+      EZNAS_HOST_DIR: "/mnt/tank/eznas"
       # The container fixes the folder's ownership to this user on start, so
       # there is nothing to chown by hand. Change only if 1000 is taken by
       # someone who should not be able to read the console's data.
@@ -37,6 +48,23 @@ services:
       TZ: "Etc/UTC"
       # Set to "1" if the console will sit behind a reverse proxy or tunnel.
       TRUST_PROXY: "0"
+    # The container starts as root only to hand /data to PUID:PGID, then runs
+    # the console as that user with no capabilities at all. These four are
+    # what that hand-over needs; see docker-entrypoint.sh.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
+    # Nothing in the image can be changed from inside it. The console writes
+    # to /data and nowhere else; /tmp is memory, and gone on restart.
+    read_only: true
+    tmpfs:
+      - /tmp
     healthcheck:
       test:
         [

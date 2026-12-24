@@ -2,6 +2,7 @@ import { useState } from "react";
 import { del, post, put, useResource } from "./api";
 import { Card, Empty, ErrorBanner, Loading, Pill } from "./components";
 import { DangerConfirm, Field, Input, JobProgress, Modal, Select, Toggle, useSubmit } from "./ui";
+import { useIsAdmin } from "./role";
 
 interface SmbShare {
   id: number;
@@ -10,6 +11,7 @@ interface SmbShare {
   enabled: boolean;
   comment?: string;
   readOnly: boolean;
+  timeMachine?: boolean;
 }
 
 interface NfsShare {
@@ -22,6 +24,7 @@ interface NfsShare {
 }
 
 interface Shares {
+  nas?: { hostname: string; address: string };
   smb: SmbShare[];
   nfs: NfsShare[];
 }
@@ -51,6 +54,7 @@ export function SharesPage() {
   const [removing, setRemoving] = useState<SmbShare | null>(null);
   const [removingNfs, setRemovingNfs] = useState<NfsShare | null>(null);
   const [jobs, setJobs] = useState<Array<{ id: number; label: string }>>([]);
+  const admin = useIsAdmin();
 
   return (
     <>
@@ -63,9 +67,15 @@ export function SharesPage() {
               : " "}
           </div>
         </div>
-        <button className="btn primary" style={{ flex: "none", padding: "8px 16px" }} onClick={() => setCreating(true)}>
-          Share a folder
-        </button>
+        {admin && (
+          <button
+            className="btn primary"
+            style={{ flex: "none", padding: "8px 16px" }}
+            onClick={() => setCreating(true)}
+          >
+            Share a folder
+          </button>
+        )}
       </div>
 
       {error && <ErrorBanner>{error}</ErrorBanner>}
@@ -95,19 +105,26 @@ export function SharesPage() {
                       <span className={`pill ${s.readOnly ? "info" : "mute"}`}>
                         {s.readOnly ? "read only" : "read and write"}
                       </span>
+                      {s.timeMachine && (
+                        <span className="pill info" style={{ marginLeft: 6 }}>
+                          Time Machine
+                        </span>
+                      )}
                     </td>
                     <td>
                       <Pill state={s.enabled ? "ONLINE" : "STOPPED"}>{s.enabled ? "on" : "off"}</Pill>
                     </td>
                     <td>
-                      <div className="row-actions">
-                        <button className="btn" onClick={() => setEditing(s)}>
-                          Edit
-                        </button>
-                        <button className="btn danger" onClick={() => setRemoving(s)}>
-                          Remove
-                        </button>
-                      </div>
+                      {admin && (
+                        <div className="row-actions">
+                          <button className="btn" onClick={() => setEditing(s)}>
+                            Edit
+                          </button>
+                          <button className="btn danger" onClick={() => setRemoving(s)}>
+                            Remove
+                          </button>
+                        </div>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -147,11 +164,13 @@ export function SharesPage() {
                           <Pill state={s.enabled ? "ONLINE" : "STOPPED"}>{s.enabled ? "on" : "off"}</Pill>
                         </td>
                         <td>
-                          <div className="row-actions">
-                            <button className="btn danger" onClick={() => setRemovingNfs(s)}>
-                              Remove
-                            </button>
-                          </div>
+                          {admin && (
+                            <div className="row-actions">
+                              <button className="btn danger" onClick={() => setRemovingNfs(s)}>
+                                Remove
+                              </button>
+                            </div>
+                          )}
                         </td>
                       </tr>
                     );
@@ -169,7 +188,9 @@ export function SharesPage() {
         <ShareFolder
           onClose={() => setCreating(false)}
           onDone={(jobId) => {
-            setCreating(false);
+            // The dialog stays: its last screen says how to connect, and
+            // whether anybody was actually given access. Closing it here is
+            // why nobody ever saw that screen.
             if (jobId) setJobs((j) => [...j, { id: jobId, label: "Applying who can use it" }]);
             void reload();
           }}
@@ -232,7 +253,13 @@ export function SharesPage() {
               key={j.id}
               jobId={j.id}
               label={j.label}
-              onDone={() => setTimeout(() => setJobs((all) => all.filter((x) => x.id !== j.id)), 6000)}
+              onDone={(done) => {
+                // A failure stays until somebody has read it.
+                if (done.state === "SUCCESS") {
+                  setTimeout(() => setJobs((all) => all.filter((x) => x.id !== j.id)), 6000);
+                }
+              }}
+              onDismiss={() => setJobs((all) => all.filter((x) => x.id !== j.id))}
             />
           ))}
         </div>
@@ -259,6 +286,10 @@ export function ShareFolder({
 }) {
   const { data: datasets } = useResource<Dataset[]>("/api/datasets", 0);
   const { data: who } = useResource<Who>(`/api/files/permissions?path=${encodeURIComponent(fixedPath ?? "/mnt")}`, 0);
+  // For the "connect like this" hints: the NAS's own name and address, not
+  // the address of whatever machine the console happens to run on.
+  const { data: shares } = useResource<Shares>("/api/shares", 0);
+  const nasName = shares?.nas?.address || shares?.nas?.hostname || "your-nas";
 
   const usable = (datasets ?? []).filter((d) => d.type !== "VOLUME" && d.mountpoint);
   const [path, setPath] = useState(fixedPath ?? "");
@@ -268,6 +299,8 @@ export function ShareFolder({
   const [grants, setGrants] = useState<Grant[]>([]);
   const [recursive, setRecursive] = useState(false);
   const [done, setDone] = useState<string | null>(null);
+  const [typedPath, setTypedPath] = useState("");
+  const [poolRootOk, setPoolRootOk] = useState(false);
   const [protocol, setProtocol] = useState<"smb" | "nfs">("smb");
   // One empty row to start: an empty list is the dangerous default, so the
   // form should look like it is waiting for something rather than finished.
@@ -277,6 +310,12 @@ export function ShareFolder({
 
   const chosen = path || usable[0]?.mountpoint || "";
   const shareName = name || chosen.split("/").pop() || "";
+  // Rewriting everything already inside only happens when there is something
+  // to apply: people for SMB, a group for a writable export.
+  const appliesAccess = protocol === "smb" ? grants.length > 0 : !readOnly && group !== null;
+  const deep = recursive && appliesAccess;
+  const poolRoot = chosen.split("/").filter(Boolean).length <= 2;
+  const deepConfirmed = !deep || (typedPath === chosen && (!poolRoot || poolRootOk));
 
   const { busy, error, submit } = useSubmit(async () => {
     if (protocol === "nfs") {
@@ -290,7 +329,8 @@ export function ShareFolder({
         // The server reads `group`. Sending `groupId` here would leave the
         // folder's permissions untouched and the export unwritable, silently.
         group,
-        recursive,
+        recursive: deep,
+        ...(deep ? { confirmRecursive: typedPath, allowPoolRoot: poolRoot && poolRootOk } : {}),
       });
       setDone(r.startedService ? "Exported, and NFS was switched on for you." : "Exported.");
       onDone(r.permissionsJobId);
@@ -300,9 +340,10 @@ export function ShareFolder({
       name: shareName,
       path: chosen,
       readOnly,
-      timeMachine,
+      timeMachine: timeMachine && !readOnly,
       access: grants,
-      recursive,
+      recursive: deep,
+      ...(deep ? { confirmRecursive: typedPath, allowPoolRoot: poolRoot && poolRootOk } : {}),
     });
     setDone(r.startedService ? "Shared, and Windows file sharing was switched on for you." : "Shared.");
     onDone(r.permissionsJobId);
@@ -339,16 +380,20 @@ export function ShareFolder({
           <p className="modal-text">
             On Linux:{" "}
             <strong className="mono">
-              sudo mount -t nfs {location.hostname}:{chosen} /mnt/somewhere
+              sudo mount -t nfs {nasName}:{chosen} /mnt/somewhere
             </strong>
           </p>
         ) : (
           <p className="modal-text">
             On Windows it is{" "}
             <strong className="mono">
-              \\{location.hostname}\{shareName}
+              \\{nasName}\{shareName}
             </strong>
-            ; on a Mac, Go → Connect to Server. People sign in with their NAS account.
+            ; on a Mac, Go → Connect to Server and enter{" "}
+            <strong className="mono">
+              smb://{nasName}/{shareName}
+            </strong>
+            . People sign in with their NAS account.
           </p>
         )}
         {protocol === "smb" && !grants.length && (
@@ -371,6 +416,7 @@ export function ShareFolder({
       }
       onClose={onClose}
       wide
+      busy={busy}
       footer={
         <>
           <button className="btn" onClick={onClose} disabled={busy}>
@@ -380,7 +426,9 @@ export function ShareFolder({
               the button says so before the round trip rather than after. */}
           <button
             className="btn primary"
-            disabled={busy || !chosen || (protocol === "smb" ? !shareName : !networks.some((n) => n.trim()))}
+            disabled={
+              busy || !chosen || !deepConfirmed || (protocol === "smb" ? !shareName : !networks.some((n) => n.trim()))
+            }
             onClick={() => void submit(undefined as void)}
           >
             {busy ? (protocol === "nfs" ? "Exporting…" : "Sharing…") : protocol === "nfs" ? "Export it" : "Share it"}
@@ -564,17 +612,48 @@ export function ShareFolder({
           onChange={setReadOnly}
           label="Read-only share — nobody can change anything through it"
         />
-        <Toggle
-          checked={timeMachine}
-          onChange={setTimeMachine}
-          label="Time Machine backups — Macs on the network will offer this folder as a backup disk"
-        />
-        <Toggle
-          checked={recursive}
-          onChange={setRecursive}
-          label="Apply this access to everything already in the folder"
-        />
+        {/* Time Machine is an SMB feature; offering it for an NFS export was a
+            switch that did nothing. And a backup disk cannot be read-only. */}
+        {protocol === "smb" && !readOnly && (
+          <Toggle
+            checked={timeMachine}
+            onChange={setTimeMachine}
+            label="Time Machine backups — Macs on the network will offer this folder as a backup disk"
+          />
+        )}
+        {appliesAccess && (
+          <Toggle
+            checked={recursive}
+            onChange={setRecursive}
+            label="Apply this access to everything already in the folder"
+          />
+        )}
       </div>
+
+      {deep && (
+        <div className="dh-section" style={{ marginTop: 14 }}>
+          <p className="modal-text" style={{ color: "var(--warn)" }}>
+            This rewrites the permissions of every file and folder inside <span className="mono">{chosen}</span>, and
+            there is no undo: whatever they were before is gone. An app that keeps its data here may lose access to it.
+          </p>
+          <Field label={`Type ${chosen} to confirm`}>
+            <Input
+              value={typedPath}
+              onChange={(e) => setTypedPath(e.target.value)}
+              placeholder={chosen}
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </Field>
+          {poolRoot && (
+            <Toggle
+              checked={poolRootOk}
+              onChange={setPoolRootOk}
+              label="This is the top of a pool — every dataset, app and share on it will be rewritten, and I want that"
+            />
+          )}
+        </div>
+      )}
 
       {error && <ErrorBanner>{error}</ErrorBanner>}
     </Modal>
@@ -588,7 +667,12 @@ function EditShare({ share, onClose, onSaved }: { share: SmbShare; onClose: () =
   const [enabled, setEnabled] = useState(share.enabled);
 
   const { busy, error, submit } = useSubmit(async () => {
-    await put(`/api/shares/smb/${share.id}`, { name, comment, readOnly, enabled });
+    await put(`/api/shares/smb/${share.id}`, {
+      name,
+      comment,
+      enabled,
+      ...(share.timeMachine ? {} : { readOnly }),
+    });
     onSaved();
   });
 
@@ -597,6 +681,7 @@ function EditShare({ share, onClose, onSaved }: { share: SmbShare; onClose: () =
       title={`Edit ${share.name}`}
       subtitle={share.path}
       onClose={onClose}
+      busy={busy}
       footer={
         <>
           <button className="btn" onClick={onClose} disabled={busy}>
@@ -615,7 +700,11 @@ function EditShare({ share, onClose, onSaved }: { share: SmbShare; onClose: () =
         <Input value={comment} onChange={(e) => setComment(e.target.value)} />
       </Field>
       <div style={{ display: "grid", gap: 8 }}>
-        <Toggle checked={readOnly} onChange={setReadOnly} label="Read-only" />
+        {share.timeMachine ? (
+          <p className="modal-text">A Time Machine share stays writable — Macs have to be able to back up to it.</p>
+        ) : (
+          <Toggle checked={readOnly} onChange={setReadOnly} label="Read-only" />
+        )}
         <Toggle checked={enabled} onChange={setEnabled} label="Available on the network" />
       </div>
       <p className="modal-text">

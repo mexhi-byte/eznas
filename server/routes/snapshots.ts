@@ -15,22 +15,40 @@ export async function handleSnapshotRoutes(ctx: NasRouteContext): Promise<boolea
       // A dataset filter has to match the dataset itself and its children,
       // which is what an operator means by "snapshots of tank14/media".
       if (dataset) filters.push(["dataset", "^", dataset]);
-      const found = await nas.call<Array<Record<string, unknown>>>("zfs.snapshot.query", [
-        // holds only appear when asked for; without extra the field is absent
-        // and every snapshot looks deletable, including ones ZFS will refuse.
-        filters,
-        { extra: { holds: true }, limit: 500, order_by: ["-name"] },
-      ]);
+      // Every snapshot, a page at a time.
+      //
+      // This used to ask for the first 500 sorted by name, descending. Names
+      // start with the dataset, so on a NAS with hourly snapshots the datasets
+      // early in the alphabet were simply absent — nothing to roll back to,
+      // and no word that anything was missing.
+      const found: Array<Record<string, unknown>> = [];
+      let truncated = false;
+      let firstOfLastPage: unknown;
+      for (let offset = 0; ; offset += SNAPSHOT_PAGE) {
+        const page = await nas.call<Array<Record<string, unknown>>>("zfs.snapshot.query", [
+          // holds only appear when asked for; without extra the field is absent
+          // and every snapshot looks deletable, including ones ZFS will refuse.
+          filters,
+          { extra: { holds: true }, limit: SNAPSHOT_PAGE, offset, order_by: ["name"] },
+        ]);
+        // A NAS that ignores `offset` would hand back the same page for ever.
+        if (page.length && page[0].name === firstOfLastPage) break;
+        firstOfLastPage = page[0]?.name;
+        found.push(...page);
+        if (page.length < SNAPSHOT_PAGE) break;
+        if (found.length >= SNAPSHOT_MAX) {
+          truncated = true;
+          break;
+        }
+      }
       // The prefix filter above is only the NAS narrowing the list. A prefix
       // also matches a neighbour — "tank/media" is the start of "tank/media2" —
       // so what counts as "this dataset and its children" is decided here.
       const snaps = dataset
         ? found.filter((s) => s.dataset === dataset || String(s.dataset).startsWith(`${dataset}/`))
         : found;
-      json(
-        res,
-        200,
-        snaps.map((s) => {
+      const items = snaps
+        .map((s) => {
           const props = (s.properties ?? {}) as Record<string, { value?: string; parsed?: unknown }>;
           return {
             name: s.name,
@@ -41,8 +59,13 @@ export async function handleSnapshotRoutes(ctx: NasRouteContext): Promise<boolea
             createdAt: epochMs(props.creation?.parsed),
             held: Object.keys((s.holds ?? {}) as Record<string, unknown>).length > 0,
           };
-        }),
-      );
+        })
+        // Newest first, by when it was taken rather than by what it is called.
+        .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0) || String(a.name).localeCompare(String(b.name)));
+      // ?full=1 says how many there are and whether the list was cut short.
+      // The bare array stays for callers that only want the rows.
+      if (url.searchParams.get("full") === "1") json(res, 200, { items, total: items.length, truncated });
+      else json(res, 200, items);
       return true;
     }
     if (method === "POST") {
@@ -170,31 +193,39 @@ export async function handleSnapshotRoutes(ctx: NasRouteContext): Promise<boolea
       );
       return true;
     }
-    if (method === "POST" || method === "PUT") {
+    if (method === "POST") {
       const b = await bodyOf(req);
-      const payload: Record<string, unknown> = {
-        dataset: str(b, "dataset"),
-        recursive: b.recursive === true,
-        enabled: b.enabled !== false,
-        naming_schema: optStr(b, "namingSchema") ?? "auto-%Y-%m-%d_%H-%M",
-        lifetime_value: Math.max(1, Number(b.lifetimeValue ?? 2)),
-        lifetime_unit: String(b.lifetimeUnit ?? "WEEK"),
-        schedule: cronOf(b.schedule),
-        allow_empty: b.allowEmpty !== false,
-      };
-      if (method === "POST") {
-        json(res, 200, await nas.call("pool.snapshottask.create", [payload]));
-      } else {
-        const id = Number(url.searchParams.get("id"));
-        if (!id) throw new Error("Which schedule?");
-        json(res, 200, await nas.call("pool.snapshottask.update", [id, payload]));
-      }
+      json(
+        res,
+        200,
+        await nas.call("pool.snapshottask.create", [
+          {
+            dataset: str(b, "dataset"),
+            recursive: b.recursive === true,
+            enabled: b.enabled !== false,
+            naming_schema: optStr(b, "namingSchema") ?? "auto-%Y-%m-%d_%H-%M",
+            lifetime_value: Math.max(1, Number(b.lifetimeValue ?? 2)),
+            lifetime_unit: String(b.lifetimeUnit ?? "WEEK"),
+            schedule: cronOf(b.schedule),
+            allow_empty: b.allowEmpty !== false,
+          },
+        ]),
+      );
+      return true;
+    }
+    if (method === "PUT") {
+      const b = await bodyOf(req);
+      const existing = await taskOf(nas, Number(url.searchParams.get("id")));
+      json(res, 200, await nas.call("pool.snapshottask.update", [existing.id, taskPatch(existing, b)]));
       return true;
     }
     if (method === "DELETE") {
-      const id = Number(url.searchParams.get("id"));
-      if (!id) throw new Error("Which schedule?");
-      json(res, 200, await nas.call("pool.snapshottask.delete", [id]));
+      const existing = await taskOf(nas, Number(url.searchParams.get("id")));
+      const b = await bodyOf(req);
+      // The dataset the schedule covers, as the NAS has it — checked here and
+      // not only in the browser.
+      confirmed(b, String(existing.dataset));
+      json(res, 200, await nas.call("pool.snapshottask.delete", [existing.id]));
       return true;
     }
   }
@@ -207,6 +238,53 @@ export async function handleSnapshotRoutes(ctx: NasRouteContext): Promise<boolea
   }
 
   return false;
+}
+
+/** How many snapshots are asked for at a time, and where the console stops. */
+const SNAPSHOT_PAGE = 1000;
+const SNAPSHOT_MAX = 50_000;
+
+type TaskRow = Record<string, unknown> & { id: number };
+
+async function taskOf(nas: NasRouteContext["nas"], id: number): Promise<TaskRow> {
+  if (!id) throw new Error("Which schedule?");
+  const rows = await nas.call<TaskRow[]>("pool.snapshottask.query", [[["id", "=", id]]]);
+  const row = rows.find((r) => Number(r.id) === id);
+  if (!row) throw new Error("That schedule no longer exists.");
+  return row;
+}
+
+/**
+ * The change an edit makes to a schedule: only what the form sent.
+ *
+ * The edit used to rebuild the whole task from defaults, so a schedule made in
+ * TrueNAS with "skip when nothing changed" or a time window lost both the
+ * first time anything about it was saved here. What the request does not
+ * mention is left as the NAS has it.
+ */
+export function taskPatch(existing: Record<string, unknown>, b: Record<string, unknown>): Record<string, unknown> {
+  const patch: Record<string, unknown> = {};
+  if (typeof b.dataset === "string" && b.dataset.trim()) patch.dataset = b.dataset.trim();
+  if (typeof b.recursive === "boolean") patch.recursive = b.recursive;
+  if (typeof b.enabled === "boolean") patch.enabled = b.enabled;
+  if (typeof b.namingSchema === "string" && b.namingSchema.trim()) patch.naming_schema = b.namingSchema.trim();
+  if (b.lifetimeValue !== undefined) patch.lifetime_value = Math.max(1, Number(b.lifetimeValue) || 1);
+  if (typeof b.lifetimeUnit === "string") patch.lifetime_unit = b.lifetimeUnit;
+  if (typeof b.allowEmpty === "boolean") patch.allow_empty = b.allowEmpty;
+  if (b.schedule && typeof b.schedule === "object") {
+    // begin and end — the hours a schedule is allowed to run in — are not
+    // cron fields and the form does not carry them, so they come from the
+    // task as it stands.
+    const was = (existing.schedule ?? {}) as Record<string, unknown>;
+    const sent = b.schedule as Record<string, unknown>;
+    const window: Record<string, string> = {};
+    for (const k of ["begin", "end"]) {
+      const v = typeof sent[k] === "string" ? sent[k] : was[k];
+      if (typeof v === "string" && /^\d{1,2}:\d{2}$/.test(v)) window[k] = v;
+    }
+    patch.schedule = { ...cronOf({ ...was, ...sent }), ...window };
+  }
+  return patch;
 }
 
 /**

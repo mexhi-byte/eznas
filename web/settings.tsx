@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useIsAdmin } from "./role";
 import { del, get, getConnection, post, put, setConnection, useResource } from "./api";
 import { Card, Empty, ErrorBanner, Loading, Pill, TAGLINE } from "./components";
 import { DangerConfirm, Field, Input, Modal, Toggle, useSubmit } from "./ui";
@@ -15,6 +16,7 @@ import {
 } from "./settings-tabs";
 import { ConsoleUsersTab } from "./console-users";
 import { describeCertificate, prettyFingerprint, type SeenCertificate } from "./certificate";
+import { CredentialSecurityCard, KeyFacts, RotateKey, type KeyInfo } from "./credentials";
 
 /* --------------------------------------------------------------- settings */
 
@@ -28,12 +30,37 @@ export interface Conn {
   connected: boolean;
   error: string | null;
   hasSudo: boolean;
+  /** "plain": no TLS. "unpinned": TLS to a certificate nothing checks. */
+  insecure?: "plain" | "unpinned" | null;
+  allowInsecure?: boolean;
+  keyInfo?: KeyInfo;
 }
 
 function ServersTab() {
   const { data, error, loading, reload } = useResource<Conn[]>("/api/connections", 15_000);
   const [editing, setEditing] = useState<Conn | "new" | null>(null);
   const [removing, setRemoving] = useState<Conn | null>(null);
+  const admin = useIsAdmin();
+  const [defaulting, setDefaulting] = useState<string | null>(null);
+  const [defaultError, setDefaultError] = useState<string | null>(null);
+
+  // The server this browser is really using: its own choice if that server
+  // still exists, otherwise the console's default.
+  const chosen = getConnection();
+  const inUse = data?.find((c) => c.id === chosen) ?? data?.find((c) => c.isDefault) ?? data?.[0];
+
+  async function makeDefault(c: Conn) {
+    setDefaulting(c.id);
+    setDefaultError(null);
+    try {
+      await put(`/api/connections/${encodeURIComponent(c.id)}`, { isDefault: true });
+      await reload();
+    } catch (e) {
+      setDefaultError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDefaulting(null);
+    }
+  }
 
   return (
     <>
@@ -41,12 +68,19 @@ function ServersTab() {
         style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14, gap: 12 }}
       >
         <span className="card-title">Which TrueNAS machines this console can manage.</span>
-        <button className="btn primary" style={{ flex: "none", padding: "8px 16px" }} onClick={() => setEditing("new")}>
-          Add a server
-        </button>
+        {admin && (
+          <button
+            className="btn primary"
+            style={{ flex: "none", padding: "8px 16px" }}
+            onClick={() => setEditing("new")}
+          >
+            Add a server
+          </button>
+        )}
       </div>
 
       {error && <ErrorBanner>{error}</ErrorBanner>}
+      {defaultError && <ErrorBanner>{defaultError}</ErrorBanner>}
       {loading && !data && <Loading rows={2} />}
 
       <div className="grid" style={{ gap: 12 }}>
@@ -56,7 +90,12 @@ function ServersTab() {
               <div style={{ minWidth: 0, flex: 1 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
                   <strong style={{ fontSize: 15 }}>{c.name}</strong>
-                  {c.isDefault && <span className="pill info">default</span>}
+                  {c.isDefault && (
+                    <span className="pill info" title="What a browser with no choice of its own opens">
+                      default
+                    </span>
+                  )}
+                  {inUse?.id === c.id && (data?.length ?? 0) > 1 && <span className="pill mute">in use here</span>}
                   <Pill state={c.connected ? "ONLINE" : "OFFLINE"}>{c.connected ? "connected" : "not connected"}</Pill>
                 </div>
                 <div className="stat-foot mono" style={{ marginTop: 4 }}>
@@ -70,9 +109,10 @@ function ServersTab() {
                 <div className="stat-foot" style={{ marginTop: 4 }}>
                   {c.fingerprint ? `certificate pinned · ${c.fingerprint.slice(0, 16)}…` : "certificate not pinned"}
                 </div>
+                <KeyFacts conn={c} />
               </div>
-              <div style={{ display: "flex", gap: 7 }}>
-                {getConnection() !== c.id && (
+              <div style={{ display: "flex", gap: 7, flexWrap: "wrap" }}>
+                {inUse?.id !== c.id && (
                   <button
                     className="btn"
                     style={{ flex: "none" }}
@@ -84,24 +124,48 @@ function ServersTab() {
                     Use
                   </button>
                 )}
-                <button className="btn" style={{ flex: "none" }} onClick={() => setEditing(c)}>
-                  Edit
-                </button>
-                <button className="btn danger" style={{ flex: "none" }} onClick={() => setRemoving(c)}>
-                  Remove
-                </button>
+                {admin && !c.isDefault && (
+                  <button
+                    className="btn"
+                    style={{ flex: "none" }}
+                    disabled={defaulting !== null}
+                    onClick={() => void makeDefault(c)}
+                    title="Open this server first, in every browser that has not chosen another"
+                  >
+                    {defaulting === c.id ? "Saving…" : "Make default"}
+                  </button>
+                )}
+                {admin && (
+                  <button className="btn" style={{ flex: "none" }} onClick={() => setEditing(c)}>
+                    Edit
+                  </button>
+                )}
+                {admin && c.hasKey && <RotateKey conn={c} onDone={() => void reload()} />}
+                {admin && (
+                  <button className="btn danger" style={{ flex: "none" }} onClick={() => setRemoving(c)}>
+                    Remove
+                  </button>
+                )}
               </div>
             </div>
           </Card>
         ))}
         {!loading && !data?.length && (
           <Card>
-            <Empty>No servers yet. Add one to get started.</Empty>
+            <Empty>
+              {admin ? "No servers yet. Add one to get started." : "No servers yet. An administrator can add one."}
+            </Empty>
           </Card>
         )}
       </div>
 
-      {!!data?.length && <PowerCard />}
+      {admin && (
+        <div style={{ marginTop: 12 }}>
+          <CredentialSecurityCard />
+        </div>
+      )}
+
+      {!!data?.length && admin && <PowerCard />}
 
       {editing && (
         <ConnectionForm
@@ -120,8 +184,10 @@ function ServersTab() {
           name={removing.name}
           verb="Remove"
           onCancel={() => setRemoving(null)}
-          onConfirm={async () => {
-            await del(`/api/connections/${removing.id}`);
+          onConfirm={async (confirm) => {
+            // The name goes with the request, so the server can hold it to the
+            // same standard the dialog does.
+            await del(`/api/connections/${encodeURIComponent(removing.id)}`, { confirm });
             if (getConnection() === removing.id) setConnection(null);
             await reload();
           }}
@@ -216,9 +282,13 @@ function ConnectionForm({ conn, onClose, onSaved }: { conn: Conn | null; onClose
   const [url, setUrl] = useState(conn?.url ?? "");
   const [apiKey, setApiKey] = useState("");
   const [sudoPassword, setSudoPassword] = useState("");
-  const [tested, setTested] = useState<{ ok: boolean; error?: string; version?: string; hostname?: string } | null>(
-    null,
-  );
+  const [tested, setTested] = useState<{
+    ok: boolean;
+    error?: string;
+    version?: string;
+    hostname?: string;
+    keyInfo?: KeyInfo;
+  } | null>(null);
   const [testing, setTesting] = useState(false);
 
   /*
@@ -233,6 +303,15 @@ function ConnectionForm({ conn, onClose, onSaved }: { conn: Conn | null; onClose
   const [cert, setCert] = useState<SeenCertificate | null>(null);
   const [certError, setCertError] = useState<string | null>(null);
   const [pin, setPin] = useState(conn ? !!conn.fingerprint : true);
+  /*
+   * The one way to save a server whose link is not verified: saying so, here,
+   * for this server. The console refuses otherwise — an API key is root on the
+   * NAS, and it would be handed to whatever answers at that address.
+   */
+  const [allowInsecure, setAllowInsecure] = useState(!!conn?.allowInsecure);
+  const plain = /^\s*(ws|http):\/\//i.test(url);
+  const local = /^\s*([a-z]+:\/\/)?(localhost|127\.|\[?::1)/i.test(url);
+  const unverified = !local && (plain || !pin);
   const changed = !!conn?.fingerprint && !!cert && cert.fingerprint !== conn.fingerprint;
 
   async function look(): Promise<SeenCertificate | null> {
@@ -261,7 +340,14 @@ function ConnectionForm({ conn, onClose, onSaved }: { conn: Conn | null; onClose
         );
     }
     const fingerprint = pin ? (seen?.fingerprint ?? conn?.fingerprint ?? null) : null;
-    const payload = { name, url, apiKey, fingerprint, sudoPassword: sudoPassword || undefined };
+    const payload = {
+      name,
+      url,
+      apiKey,
+      fingerprint,
+      sudoPassword: sudoPassword || undefined,
+      allowInsecure: unverified && allowInsecure,
+    };
     if (conn) await put(`/api/connections/${conn.id}`, payload);
     else await post("/api/connections", payload);
     onSaved();
@@ -276,11 +362,13 @@ function ConnectionForm({ conn, onClose, onSaved }: { conn: Conn | null; onClose
         error?: string;
         version?: string;
         hostname?: string;
+        keyInfo?: KeyInfo;
         certificate: SeenCertificate | null;
       }>("/api/connections/test", {
         url,
         apiKey,
         fingerprint: pin ? (cert?.fingerprint ?? conn?.fingerprint ?? null) : null,
+        allowInsecure: unverified && allowInsecure,
       });
       setTested(r);
       if (r.certificate) setCert(r.certificate);
@@ -297,6 +385,7 @@ function ConnectionForm({ conn, onClose, onSaved }: { conn: Conn | null; onClose
       title={conn ? `Edit ${conn.name}` : "Add a TrueNAS server"}
       subtitle="The API key is stored encrypted and never sent back to the browser."
       onClose={onClose}
+      busy={busy || testing}
       footer={
         <>
           <button className="btn" onClick={onClose} disabled={busy}>
@@ -322,7 +411,13 @@ function ConnectionForm({ conn, onClose, onSaved }: { conn: Conn | null; onClose
       <Field label="Address" hint="An address is enough — 192.168.1.10. https:// and /api/current are added for you.">
         <Input
           value={url}
-          onChange={(e) => setUrl(e.target.value)}
+          onChange={(e) => {
+            setUrl(e.target.value);
+            // A test of the old address says nothing about the new one, and
+            // neither does the certificate that address showed.
+            setTested(null);
+            setCert(null);
+          }}
           onBlur={() => void look()}
           placeholder="192.168.1.10"
         />
@@ -335,8 +430,14 @@ function ConnectionForm({ conn, onClose, onSaved }: { conn: Conn | null; onClose
         <Input
           type="password"
           value={apiKey}
-          onChange={(e) => setApiKey(e.target.value)}
+          onChange={(e) => {
+            setApiKey(e.target.value);
+            setTested(null);
+          }}
           placeholder={conn ? "unchanged" : "1-…"}
+          autoComplete="off"
+          data-1p-ignore
+          data-lpignore="true"
         />
       </Field>
 
@@ -373,6 +474,22 @@ function ConnectionForm({ conn, onClose, onSaved }: { conn: Conn | null; onClose
           TrueNAS uses a self-signed certificate, so this pin is the only way the connection can be authenticated.
           Without it the API key travels over a link nothing has verified.
         </div>
+        {unverified && (
+          <div style={{ marginTop: 10 }}>
+            <Toggle
+              checked={allowInsecure}
+              onChange={setAllowInsecure}
+              label={
+                plain ? "Allow an unencrypted connection to this server" : "Connect without checking the certificate"
+              }
+            />
+            <div className="field-hint" style={{ marginTop: 4, color: "var(--warn)" }}>
+              {plain
+                ? "ws:// and http:// send the API key across the network in the clear, where anything on the path can read it — and TrueNAS revokes a key it sees used over plain HTTP. The console will not save this server unless you switch this on."
+                : "Whatever answers at this address would be given the API key. The console will not save this server unless you switch this on; pinning the certificate above is the safe choice."}
+            </div>
+          </div>
+        )}
       </div>
 
       <Field
@@ -386,12 +503,19 @@ function ConnectionForm({ conn, onClose, onSaved }: { conn: Conn | null; onClose
           value={sudoPassword}
           onChange={(e) => setSudoPassword(e.target.value)}
           placeholder={conn?.hasSudo ? "saved" : "not saved"}
+          autoComplete="new-password"
         />
       </Field>
 
       {tested && (
-        <div className={tested.ok ? "job done" : "error-banner"} style={{ marginBottom: 0 }}>
-          {tested.ok ? `Reached ${tested.hostname} running TrueNAS ${tested.version}.` : tested.error}
+        <div className={tested.ok ? "job done" : "error-banner"} role="status" style={{ marginBottom: 0 }}>
+          {tested.ok
+            ? `Reached ${tested.hostname} running TrueNAS ${tested.version}${
+                tested.keyInfo?.user
+                  ? `, signed in as ${tested.keyInfo.user}${tested.keyInfo.root ? " (root’s own key)" : ""}`
+                  : ""
+              }.`
+            : tested.error}
         </div>
       )}
       {error && <ErrorBanner>{error}</ErrorBanner>}
@@ -416,10 +540,10 @@ const TABS: Array<{ id: TabId; label: string; adminOnly?: true }> = [
   { id: "people", label: "Console users" },
   { id: "appearance", label: "Appearance" },
   { id: "security", label: "Security" },
-  { id: "notifications", label: "Notifications" },
-  { id: "email", label: "Email" },
-  { id: "updates", label: "NAS updates" },
-  { id: "console-update", label: "App updates" },
+  { id: "notifications", label: "Notifications", adminOnly: true },
+  { id: "email", label: "Email", adminOnly: true },
+  { id: "updates", label: "NAS updates", adminOnly: true },
+  { id: "console-update", label: "App updates", adminOnly: true },
   { id: "activity", label: "Activity", adminOnly: true },
   { id: "about", label: "About" },
 ];
@@ -435,6 +559,7 @@ export interface ConsoleSettings {
     emailLevel: "info" | "warn" | "bad";
     webhooks: Webhook[];
     greetName: string;
+    digest?: "off" | "weekly";
   };
 }
 
@@ -442,14 +567,32 @@ export function SettingsPage({ me }: { me: { username: string; role: "admin" | "
   const [tab, setTab] = useState<TabId>("servers");
   const { data, reload } = useResource<ConsoleSettings>("/api/settings", 0);
 
+  const admin = me.role === "admin";
+  const [themeError, setThemeError] = useState<string | null>(null);
+  const [, repaint] = useState(0);
+
   async function applyTheme(theme: string) {
     // Applied to the document first so the choice is felt immediately; the
     // round trip only decides what a fresh browser gets.
     document.documentElement.dataset.theme = theme;
     localStorage.setItem("tnui:theme", theme);
-    await put("/api/settings", { theme });
-    await reload();
+    repaint((n) => n + 1);
+    setThemeError(null);
+    // The console-wide default is an administrator's to set. For a viewer the
+    // choice is this browser's, and that is already done.
+    if (!admin) return;
+    try {
+      await put("/api/settings", { theme });
+      await reload();
+    } catch (e) {
+      setThemeError(
+        `Applied in this browser, but not saved as the console's default: ${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
   }
+
+  // What a viewer has no use for: every control on these is a write.
+  const visible = TABS.filter((t) => !t.adminOnly || admin);
 
   return (
     <>
@@ -460,9 +603,15 @@ export function SettingsPage({ me }: { me: { username: string; role: "admin" | "
         </div>
       </div>
 
-      <div className="tabs">
-        {TABS.filter((t) => !t.adminOnly || me.role === "admin").map((t) => (
-          <button key={t.id} className={`tab ${tab === t.id ? "on" : ""}`} onClick={() => setTab(t.id)}>
+      <div className="tabs" role="tablist">
+        {visible.map((t) => (
+          <button
+            key={t.id}
+            role="tab"
+            aria-selected={tab === t.id}
+            className={`tab ${tab === t.id ? "on" : ""}`}
+            onClick={() => setTab(t.id)}
+          >
             {t.label}
           </button>
         ))}
@@ -476,6 +625,7 @@ export function SettingsPage({ me }: { me: { username: string; role: "admin" | "
           onTheme={(t) => void applyTheme(t)}
         />
       )}
+      {tab === "appearance" && themeError && <ErrorBanner>{themeError}</ErrorBanner>}
       {tab === "security" && <SecurityTab me={me} />}
       {tab === "notifications" && data && <NotificationsTab notify={data.notify} onSaved={() => void reload()} />}
       {tab === "email" && <EmailTab />}
@@ -547,9 +697,46 @@ function AboutTab() {
 function ConsoleBackupCard() {
   const [restoring, setRestoring] = useState<Record<string, unknown> | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const [restored, setRestored] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const admin = useIsAdmin();
+
+  /*
+   * Fetched, not linked. A plain link to the export gave a viewer — or anyone
+   * whose session had lapsed — a file called eznas-backup.json holding an
+   * error message, which looks like a backup until the day it is needed.
+   */
+  async function download() {
+    setDownloading(true);
+    setMessage(null);
+    try {
+      const res = await fetch("/api/console/export", { credentials: "same-origin" });
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error ?? `The backup could not be made (${res.status}).`);
+      }
+      const blob = await res.blob();
+      const name =
+        /filename="?([^";]+)"?/.exec(res.headers.get("content-disposition") ?? "")?.[1] ??
+        `eznas-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      const href = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = href;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(href), 10_000);
+    } catch (e) {
+      setMessage(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDownloading(false);
+    }
+  }
 
   async function pick(file: File | undefined) {
     if (!file) return;
+    setMessage(null);
     try {
       const parsed = JSON.parse(await file.text()) as Record<string, unknown>;
       if (parsed.format !== "eznas-backup") throw new Error("That is not an EzNAS backup file.");
@@ -565,20 +752,33 @@ function ConsoleBackupCard() {
         One file with the servers, their encrypted API keys, the key that decrypts them, the console's accounts and
         settings. Keep it with your other backups and treat it like a password: with it, someone has your NAS.
       </p>
-      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-        <a className="btn" href="/api/console/export" download>
-          Download a backup
-        </a>
-        <label className="btn" style={{ cursor: "pointer" }}>
-          Restore from a backup…
-          <input
-            type="file"
-            accept="application/json,.json"
-            style={{ display: "none" }}
-            onChange={(e) => void pick(e.target.files?.[0])}
-          />
-        </label>
-      </div>
+      {admin ? (
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button className="btn" onClick={() => void download()} disabled={downloading}>
+            {downloading ? "Preparing…" : "Download a backup"}
+          </button>
+          <label className="btn file-btn" style={{ cursor: "pointer" }}>
+            Restore from a backup…
+            <input
+              type="file"
+              accept="application/json,.json"
+              className="sr-only"
+              onChange={(e) => {
+                void pick(e.target.files?.[0]);
+                // So choosing the same file twice asks twice.
+                e.target.value = "";
+              }}
+            />
+          </label>
+        </div>
+      ) : (
+        <p className="modal-text">Backing up and restoring the console is an administrator's job.</p>
+      )}
+      {restored && (
+        <div className="job done" role="status" style={{ marginTop: 12, marginBottom: 0 }}>
+          ✓ Restored. The console is restarting; sign in again in a few seconds.
+        </div>
+      )}
       {message && <ErrorBanner>{message}</ErrorBanner>}
       {restoring && (
         <DangerConfirm
@@ -588,7 +788,8 @@ function ConsoleBackupCard() {
           onCancel={() => setRestoring(null)}
           onConfirm={async (confirm) => {
             await post("/api/console/import", { ...restoring, confirm });
-            setMessage("Restored. The console is restarting; sign in again in a few seconds.");
+            setMessage(null);
+            setRestored(true);
           }}
           extra={
             <p className="modal-text" style={{ marginTop: 10 }}>

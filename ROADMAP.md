@@ -42,17 +42,27 @@ a dialog, and a patch release when reported.
 
 - **Per-account folder scopes**, so a viewer opens only their folders, and a
   security audit of the whole console — [docs/AUDIT-2026-12.md](docs/AUDIT-2026-12.md).
+- **A light theme**, and **an audit log** of who changed what.
+- **A signed image and a hardened container**: cosign signatures and an SBOM,
+  a release pipeline whose build step cannot publish, a read-only container
+  with its capabilities dropped.
+
+## Not yet proven
+
+No release has been verified on real TrueNAS hardware as part of being
+released. Everything is run against the mock, the unit tests and the browser
+test. The first thing this project needs from anyone with a spare NAS is a run
+of the setup wizard, a backup, an encrypted folder and a disk replacement on a
+real 25.04 or 25.10 box, and an issue saying what happened.
 
 ## After 1.0
 
 In rough order of leverage.
 
-- **Light theme.** Seven themes, all dark.
 - **Internationalisation.** Wrap the strings; Albanian and German first.
 - **Accessibility pass.** Focus traps, tablist roles, keyboard for the file
   browser and drive map.
 - **Installable on a phone**, with push notifications that need no third party.
-- **Audit log.** Who did what to which NAS.
 - **Command palette.**
 - **The console's own HTTPS.**
 - **Virtual machines**, read-only first.

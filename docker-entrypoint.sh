@@ -13,6 +13,15 @@
 # su-exec, which replaces this shell rather than wrapping it: the console is
 # PID 1 and receives the stop signal directly. Started with --user already,
 # there is nothing to fix and nothing to drop, and this just runs the command.
+#
+# What that needs from the container, for anyone starting it with
+# --cap-drop=ALL (install.sh and the Custom App file both do):
+#   CHOWN         to hand /data to the console's user
+#   DAC_OVERRIDE  to look inside a /data that already belongs to someone else
+#   SETUID/SETGID for su-exec to become that user
+# Nothing else, and none of them survive the switch: the console runs with no
+# capabilities at all. su-exec is not a setuid program, so no-new-privileges
+# does not get in its way.
 set -eu
 
 if [ "$(id -u)" = "0" ]; then

@@ -30,6 +30,13 @@ export interface Entry {
   path: string;
   /** Final HTTP status. 2xx did it, 4xx refused it, 5xx is the console's fault. */
   status: number;
+  /**
+   * What happened, for the entries a method and a path do not explain: a
+   * lockout after repeated wrong passwords, a second factor replaced, a backup
+   * downloaded (a GET, so otherwise not recorded at all).
+   */
+  event?: string;
+  detail?: string;
 }
 
 const FILE = dataFile("AUDIT_FILE", "audit.jsonl");
@@ -48,7 +55,7 @@ let fileFor = (): string => FILE;
 let rotatedFor = (): string => ROTATED;
 
 /** Point the module at a different file. Only tests should call this. */
-export function _setPathsForTests(file: string): void {
+export function setPathsForTests(file: string): void {
   fileFor = () => file;
   rotatedFor = () => `${file}.1`;
 }
@@ -82,6 +89,25 @@ export function log(entry: Entry): void {
     // triggered it. Loud enough to be noticed, quiet enough to be ignored.
     console.error("[audit] could not append:", e instanceof Error ? e.message : e);
   }
+}
+
+/** Record something a request line alone does not say. */
+export function note(
+  event: string,
+  who: { id: string; username: string } | null,
+  detail?: string,
+  request: { method?: string; path?: string; status?: number } = {},
+): void {
+  log({
+    ts: Date.now(),
+    accountId: who?.id ?? null,
+    username: who?.username ?? null,
+    method: request.method ?? "EVENT",
+    path: request.path ?? "",
+    status: request.status ?? 0,
+    event,
+    ...(detail ? { detail: detail.slice(0, 300) } : {}),
+  });
 }
 
 /**

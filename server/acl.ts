@@ -46,3 +46,29 @@ export function levelToPerms(level: string): Required<AclPerms> {
       return { READ: true, WRITE: false, EXECUTE: true };
   }
 }
+
+/** `/mnt/tank` — the top of a pool, which holds every dataset, app and share on it. */
+export const isPoolRoot = (path: string): boolean => path.split("/").filter(Boolean).length <= 2;
+
+/**
+ * A recursive rewrite of ownership or permissions has to be asked for twice.
+ *
+ * It touches every file beneath the folder and there is no undo: the previous
+ * owners and ACLs are simply gone. One toggle and a click was all it took, on
+ * a pool root included, where it locks every app out of its own data. The
+ * request must now carry the folder's path typed back, and for the top of a
+ * pool a second, explicit flag.
+ */
+export function guardRecursive(body: Record<string, unknown>, target: string): void {
+  if (body.recursive !== true) return;
+  if (String(body.confirmRecursive ?? "") !== target) {
+    throw new Error(
+      `Applying this to everything inside ${target} cannot be undone. To confirm, the request must include "confirmRecursive": "${target}".`,
+    );
+  }
+  if (isPoolRoot(target) && body.allowPoolRoot !== true) {
+    throw new Error(
+      `${target} is the top of a pool: a recursive change there rewrites every dataset, app and share on it. Choose a folder inside it, or send "allowPoolRoot": true to insist.`,
+    );
+  }
+}

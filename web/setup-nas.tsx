@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { bytes, get, post } from "./api";
 import { ErrorBanner, Loading } from "./components";
-import { Field, Input, Modal, Toggle } from "./ui";
+import { Field, Input, Modal, Select, Toggle } from "./ui";
 
 /**
  * A box with empty drives to a working home server, in one sitting.
@@ -24,7 +24,15 @@ const STEPS: Array<{ id: Step; label: string }> = [
 ];
 
 interface Layouts {
-  drives: Array<{ name: string; size: number; type?: string }>;
+  drives: Array<{
+    name: string;
+    size: number;
+    type?: string;
+    model: string | null;
+    serial: string | null;
+    /** What is on the drive already, in words, or null for a blank one. */
+    previous: string | null;
+  }>;
   options: Array<{
     layout: string;
     usable: number;
@@ -40,11 +48,14 @@ interface Person {
 }
 interface StepResult {
   label: string;
-  state: "pending" | "running" | "done" | "failed";
+  state: "pending" | "running" | "done" | "failed" | "skipped";
   detail?: string;
 }
 
 const SUGGESTED = ["Family", "Media", "Backups"];
+
+/** The NAS said the job failed — as opposed to the question not getting through. */
+class JobFailed extends Error {}
 
 export function SetupNasWizard({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
   const [step, setStep] = useState<Step>("pool");
@@ -59,46 +70,132 @@ export function SetupNasWizard({ onClose, onDone }: { onClose: () => void; onDon
   const [scrub, setScrub] = useState(true);
   const [smart, setSmart] = useState(true);
   const [results, setResults] = useState<StepResult[]>([]);
+  // Pools that are already here. A run that stopped after building the pool
+  // leaves no unused drives, so "run this again" has to be able to carry on
+  // with the pool it made rather than dead-end on the first page.
+  const [pools, setPools] = useState<string[]>([]);
+  const [existing, setExisting] = useState("");
+  const [erase, setErase] = useState<string[]>([]);
+  const [typed, setTyped] = useState("");
+  const [running, setRunning] = useState(false);
+  const [askStop, setAskStop] = useState(false);
+  const [stopped, setStopped] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  // Read between steps. A ref, because the loop that reads it started before
+  // whatever render the button was pressed in.
+  const cancel = useRef(false);
 
   useEffect(() => {
-    get<Layouts>("/api/pools/layouts")
-      .then((l) => {
+    let gone = false;
+    Promise.all([get<Layouts>("/api/pools/layouts"), get<Array<{ name: string }>>("/api/pools").catch(() => [])])
+      .then(([l, ps]) => {
+        if (gone) return;
         setLayouts(l);
         setLayout(l.options.find((o) => o.recommended)?.layout ?? "");
+        setPools(ps.map((p) => p.name));
+        if (!l.drives.length && ps.length) setExisting(ps[0].name);
       })
-      .catch((e) => setLoadError(e instanceof Error ? e.message : String(e)));
+      .catch((e) => !gone && setLoadError(e instanceof Error ? e.message : String(e)));
+    return () => {
+      gone = true;
+      // If the dialog is torn down some other way, the work still stops at the
+      // end of the step in hand instead of carrying on unseen.
+      cancel.current = true;
+    };
   }, []);
 
   const chosen = layouts?.options.find((o) => o.layout === layout);
+  const pool = existing || poolName;
+  const dirty = (layouts?.drives ?? []).filter((d) => d.previous);
+  const agreed = dirty.every((d) => erase.includes(d.name));
+  const poolReady = existing ? true : !!chosen && !!poolName.trim() && agreed;
+
+  /** Closing while work is in hand asks first, and stops rather than hides. */
+  function requestClose() {
+    if (running) setAskStop(true);
+    else onClose();
+  }
   const validPeople = people.filter((p) => p.username.trim() && p.password.length >= 8);
   const index = STEPS.findIndex((s) => s.id === step);
 
   async function run() {
     setStep("run");
+    setRunning(true);
+    setStopped(false);
+    setStopping(false);
+    cancel.current = false;
+
+    /** "Already there" is a step done, which is what makes running this twice safe. */
+    const skip = (why: string) => `already there — ${why}`;
+    // What exists before anything is touched, so a second run picks up where
+    // the first stopped instead of failing on the first thing it made.
+    const before = {
+      datasets: new Set<string>(),
+      users: new Map<string, number>(),
+      shares: new Set<string>(),
+      snapshotted: new Set<string>(),
+      scrubbed: new Set<string>(),
+      selfTests: 0,
+    };
+    const lookUp = async () => {
+      const [ds, us, sh, tasks, safety] = await Promise.all([
+        get<Array<{ name: string }>>("/api/datasets").catch(() => []),
+        get<Array<{ id: number; username: string }>>("/api/users").catch(() => []),
+        get<{ smb?: Array<{ name: string }> }>("/api/shares").catch(() => ({ smb: [] })),
+        get<Array<{ dataset: string }>>("/api/snapshot-tasks").catch(() => []),
+        get<{ scrubs?: Array<{ pool: string }>; smartTests?: unknown[] }>("/api/safety").catch(() => ({})),
+      ]);
+      for (const d of ds) before.datasets.add(d.name);
+      for (const u of us) before.users.set(u.username, u.id);
+      for (const x of sh.smb ?? []) before.shares.add(String(x.name).toLowerCase());
+      for (const t of tasks) before.snapshotted.add(t.dataset);
+      for (const x of (safety as { scrubs?: Array<{ pool: string }> }).scrubs ?? []) before.scrubbed.add(x.pool);
+      before.selfTests = ((safety as { smartTests?: unknown[] }).smartTests ?? []).length;
+    };
+
     const plan: Array<{ label: string; go: (ctx: Record<string, unknown>) => Promise<string | void> }> = [];
-    plan.push({
-      label: `Create the pool ${poolName} (${layout})`,
-      go: async () => {
-        const { jobId } = await post<{ jobId: number }>("/api/pools", {
-          name: poolName,
-          layout,
-          disks: layouts!.drives.map((d) => d.name),
-        });
-        // Building a pool takes a little while; wait for the NAS to say so.
-        for (;;) {
-          const j = await get<{ state: string; error: string | null }>(`/api/jobs/${jobId}`);
-          if (j.state === "SUCCESS") return;
-          if (j.state === "FAILED" || j.state === "ABORTED")
-            throw new Error(j.error ?? "The NAS could not build the pool.");
-          await new Promise((r) => setTimeout(r, 1500));
-        }
-      },
-    });
+    if (!existing) {
+      plan.push({
+        label: `Create the pool ${poolName} (${layout})`,
+        go: async () => {
+          const { jobId } = await post<{ jobId: number }>("/api/pools", {
+            name: poolName,
+            layout,
+            disks: layouts!.drives.map((d) => d.name),
+            overwrite: erase,
+            confirm: typed,
+          });
+          // Building a pool takes a little while; wait for the NAS to say so.
+          // One poll that does not come back is not the pool failing: the
+          // build is still going on the NAS, so ask again before giving up.
+          let misses = 0;
+          for (;;) {
+            try {
+              const j = await get<{ state: string; error: string | null }>(`/api/jobs/${jobId}`);
+              misses = 0;
+              if (j.state === "SUCCESS") return;
+              if (j.state === "FAILED" || j.state === "ABORTED")
+                throw new JobFailed(j.error ?? "The NAS could not build the pool.");
+            } catch (e) {
+              if (e instanceof JobFailed) throw e;
+              if (++misses >= 40) {
+                throw new Error(
+                  `Lost touch with the console while the pool was being built (${e instanceof Error ? e.message : String(e)}). The NAS may still be building it — check the Pools tab, then run this again to carry on with that pool.`,
+                  { cause: e },
+                );
+              }
+            }
+            await new Promise((r) => setTimeout(r, 1500));
+          }
+        },
+      });
+    }
     for (const f of folders) {
       plan.push({
         label: `Create the folder ${f}`,
         go: async () => {
-          await post("/api/datasets", { name: `${poolName}/${f}`, type: "FILESYSTEM", compression: "LZ4" });
+          if (before.datasets.has(`${pool}/${f}`)) return skip("left as it is");
+          await post("/api/datasets", { name: `${pool}/${f}`, type: "FILESYSTEM", compression: "LZ4" });
         },
       });
     }
@@ -106,9 +203,15 @@ export function SetupNasWizard({ onClose, onDone }: { onClose: () => void; onDon
       plan.push({
         label: `Create the account ${p.username}`,
         go: async (ctx) => {
+          const name = p.username.trim();
+          const had = before.users.get(name);
+          if (had !== undefined) {
+            (ctx.userIds as number[]).push(had);
+            return skip("its password was not changed");
+          }
           const u = await post<{ id: number }>("/api/users", {
-            username: p.username.trim(),
-            fullName: p.username.trim(),
+            username: name,
+            fullName: name,
             password: p.password,
             smb: true,
           });
@@ -120,9 +223,10 @@ export function SetupNasWizard({ onClose, onDone }: { onClose: () => void; onDon
       plan.push({
         label: `Share ${f} with everyone in the household`,
         go: async (ctx) => {
+          if (before.shares.has(f.toLowerCase())) return skip("who can open it was not changed");
           const r = await post<{ startedService: boolean }>("/api/shares/smb", {
             name: f,
-            path: `/mnt/${poolName}/${f}`,
+            path: `/mnt/${pool}/${f}`,
             readOnly: false,
             access: (ctx.userIds as number[]).map((id) => ({ kind: "user", id, level: "write" })),
             recursive: true,
@@ -136,8 +240,9 @@ export function SetupNasWizard({ onClose, onDone }: { onClose: () => void; onDon
         plan.push({
           label: `Take a snapshot of ${f} every night, kept two weeks`,
           go: async () => {
+            if (before.snapshotted.has(`${pool}/${f}`)) return skip("it has a schedule");
             await post("/api/snapshot-tasks", {
-              dataset: `${poolName}/${f}`,
+              dataset: `${pool}/${f}`,
               recursive: true,
               lifetimeValue: 2,
               lifetimeUnit: "WEEK",
@@ -149,30 +254,50 @@ export function SetupNasWizard({ onClose, onDone }: { onClose: () => void; onDon
     }
     if (scrub)
       plan.push({
-        label: `Scrub ${poolName} monthly`,
-        go: async () => void (await post("/api/safety/scrubs", { pool: poolName })),
+        label: `Scrub ${pool} monthly`,
+        go: async () => {
+          if (before.scrubbed.has(pool)) return skip("it has a schedule");
+          await post("/api/safety/scrubs", { pool });
+        },
       });
     if (smart)
       plan.push({
         label: "Test every drive weekly",
-        go: async () => void (await post("/api/safety/smart-tests", { type: "SHORT" })),
+        go: async () => {
+          if (before.selfTests > 0) return skip("a self-test schedule exists");
+          await post("/api/safety/smart-tests", { type: "SHORT" });
+        },
       });
 
     const state: StepResult[] = plan.map((p) => ({ label: p.label, state: "pending" }));
     setResults([...state]);
     const ctx: Record<string, unknown> = { userIds: [] };
-    for (let i = 0; i < plan.length; i++) {
-      state[i] = { ...state[i], state: "running" };
-      setResults([...state]);
-      try {
-        const detail = await plan[i].go(ctx);
-        state[i] = { ...state[i], state: "done", detail: detail ?? undefined };
-      } catch (e) {
-        state[i] = { ...state[i], state: "failed", detail: e instanceof Error ? e.message : String(e) };
+    try {
+      await lookUp();
+      for (let i = 0; i < plan.length; i++) {
+        // Asked to stop: what is done stays done, and nothing else is started.
+        if (cancel.current) {
+          for (let j = i; j < plan.length; j++) state[j] = { ...state[j], state: "skipped", detail: "not started" };
+          setResults([...state]);
+          setStopped(true);
+          return;
+        }
+        state[i] = { ...state[i], state: "running" };
         setResults([...state]);
-        return;
+        try {
+          const detail = await plan[i].go(ctx);
+          state[i] = { ...state[i], state: "done", detail: detail ?? undefined };
+        } catch (e) {
+          state[i] = { ...state[i], state: "failed", detail: e instanceof Error ? e.message : String(e) };
+          setResults([...state]);
+          return;
+        }
+        setResults([...state]);
       }
-      setResults([...state]);
+    } finally {
+      setRunning(false);
+      setAskStop(false);
+      setStopping(false);
     }
   }
 
@@ -183,13 +308,21 @@ export function SetupNasWizard({ onClose, onDone }: { onClose: () => void; onDon
     <Modal
       title="Set up this NAS"
       subtitle="A pool, some folders, the people, the shares, and the protection — then one button."
-      onClose={onClose}
+      onClose={requestClose}
       wide
       footer={
         step === "run" ? (
-          <button className="btn primary" onClick={finished ? onDone : onClose}>
-            {finished ? "Open the console" : failed ? "Close" : "Working…"}
-          </button>
+          running ? (
+            // Never a button that closes the dialog under a run in progress.
+            // This one asks the run to stop, and says so.
+            <button className="btn" disabled={stopping} onClick={() => setAskStop(true)}>
+              {stopping ? "Stopping after this step…" : "Stop"}
+            </button>
+          ) : (
+            <button className="btn primary" onClick={finished ? onDone : onClose}>
+              {finished ? "Open the console" : "Close"}
+            </button>
+          )
         ) : (
           <>
             {index > 0 && (
@@ -201,13 +334,17 @@ export function SetupNasWizard({ onClose, onDone }: { onClose: () => void; onDon
               Cancel
             </button>
             {step === "summary" ? (
-              <button className="btn primary" onClick={() => void run()} disabled={!chosen || !folders.length}>
-                Do it
+              <button
+                className={existing ? "btn primary" : "btn danger-solid"}
+                onClick={() => void run()}
+                disabled={!poolReady || !folders.length || (!existing && typed !== poolName)}
+              >
+                {existing ? "Do it" : `Erase ${layouts?.drives.length ?? 0} drives and do it`}
               </button>
             ) : (
               <button
                 className="btn primary"
-                disabled={(step === "pool" && (!chosen || !poolName.trim())) || (step === "folders" && !folders.length)}
+                disabled={(step === "pool" && !poolReady) || (step === "folders" && !folders.length)}
                 onClick={() => setStep(STEPS[index + 1].id)}
               >
                 Next
@@ -232,18 +369,70 @@ export function SetupNasWizard({ onClose, onDone }: { onClose: () => void; onDon
         <>
           {loadError && <ErrorBanner>{loadError}</ErrorBanner>}
           {!layouts && !loadError && <Loading rows={3} />}
-          {layouts && !layouts.drives.length && (
+          {layouts && !layouts.drives.length && !pools.length && (
             <p className="modal-text">
-              Every drive is already in a pool. This wizard is for a box with empty drives; the Pools tab can grow what
-              exists.
+              There is no drive that is not already in use, and no pool to carry on with. Add a drive, or check the
+              Drives page for one that needs wiping first.
             </p>
           )}
-          {layouts && layouts.drives.length > 0 && (
+          {layouts && pools.length > 0 && (
             <>
               <p className="modal-text" style={{ marginTop: 0 }}>
-                {layouts.drives.length} drive{layouts.drives.length === 1 ? "" : "s"} not in any pool:{" "}
-                {layouts.drives.map((d) => `${d.name} (${bytes(d.size)})`).join(", ")}. All of them go into the pool.
+                {layouts.drives.length
+                  ? "There is already a pool here. Build a new one from the unused drives, or set up the one that exists."
+                  : "Every drive is already in a pool, so this carries on with a pool that exists: folders, people, shares and protection. Anything already there is left as it is."}
               </p>
+              <Field label="Pool to set up">
+                <Select value={existing} onChange={(e) => setExisting(e.target.value)}>
+                  {layouts.drives.length > 0 && <option value="">A new pool from the unused drives</option>}
+                  {pools.map((p) => (
+                    <option key={p} value={p}>
+                      {p} (already here)
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+            </>
+          )}
+          {layouts && layouts.drives.length > 0 && !existing && (
+            <>
+              <p className="modal-text" style={{ marginTop: 0 }}>
+                {layouts.drives.length} drive{layouts.drives.length === 1 ? "" : "s"} not in any pool. All of them go
+                into the pool, and everything on them is erased:
+              </p>
+              <div className="grid" style={{ gap: 6, marginBottom: 12 }}>
+                {layouts.drives.map((d) => (
+                  <div key={d.name}>
+                    <div className="disk-pick on" style={{ cursor: "default" }}>
+                      <span className="mono" style={{ minWidth: 46 }}>
+                        {d.name}
+                      </span>
+                      <span style={{ flex: 1, color: "var(--muted)", fontSize: 12.5 }}>
+                        {d.model ?? "Unknown model"}
+                        {d.serial ? ` · ${d.serial}` : ""}
+                      </span>
+                      <span className="num" style={{ fontSize: 12.5 }}>
+                        {bytes(d.size)}
+                      </span>
+                    </div>
+                    {d.previous && (
+                      <label
+                        className="toggle"
+                        style={{ margin: "4px 0 2px 8px", color: "var(--bad)", fontSize: 12.5 }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={erase.includes(d.name)}
+                          onChange={(e) =>
+                            setErase((all) => (e.target.checked ? [...all, d.name] : all.filter((x) => x !== d.name)))
+                          }
+                        />
+                        <span>Not empty. {d.previous} Tick to confirm it may be erased.</span>
+                      </label>
+                    )}
+                  </div>
+                ))}
+              </div>
               <Field label="Pool name" hint="Short, lower-case. It becomes part of every folder's path.">
                 <Input
                   value={poolName}
@@ -373,7 +562,7 @@ export function SetupNasWizard({ onClose, onDone }: { onClose: () => void; onDon
           <Toggle
             checked={scrub}
             onChange={setScrub}
-            label={`Scrub ${poolName} once a month, so silent corruption is found and repaired`}
+            label={`Scrub ${pool} once a month, so silent corruption is found and repaired`}
           />
           <Toggle
             checked={smart}
@@ -387,12 +576,14 @@ export function SetupNasWizard({ onClose, onDone }: { onClose: () => void; onDon
         </div>
       )}
 
-      {step === "summary" && chosen && (
+      {step === "summary" && (existing || chosen) && (
         <div className="kv">
           <div>
             <span>Pool</span>
             <b>
-              {poolName}, {chosen.layout.toLowerCase()} of {layouts?.drives.length} drives, {bytes(chosen.usable)}
+              {existing
+                ? `${existing}, as it is`
+                : `${poolName}, ${chosen!.layout.toLowerCase()} of ${layouts?.drives.length} drives, ${bytes(chosen!.usable)}`}
             </b>
           </div>
           <div>
@@ -421,12 +612,57 @@ export function SetupNasWizard({ onClose, onDone }: { onClose: () => void; onDon
         </div>
       )}
 
+      {step === "summary" && !existing && chosen && (
+        <Field
+          label={`Type ${poolName} to confirm`}
+          hint={`Building the pool erases all ${layouts?.drives.length ?? 0} drives listed on the first page.`}
+        >
+          <Input value={typed} onChange={(e) => setTyped(e.target.value)} placeholder={poolName} autoComplete="off" />
+        </Field>
+      )}
+
+      {step === "run" && askStop && running && (
+        <div className="notice warn" style={{ marginBottom: 12 }}>
+          <div>
+            <div>Stop here?</div>
+            <div className="stat-foot">
+              The step in hand is finished first — a pool half built cannot be abandoned — and nothing after it is
+              started. What is already done stays.
+            </div>
+            <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+              <button className="btn" style={{ flex: "none" }} onClick={() => setAskStop(false)} disabled={stopping}>
+                Keep going
+              </button>
+              <button
+                className="btn danger"
+                style={{ flex: "none" }}
+                disabled={stopping}
+                onClick={() => {
+                  cancel.current = true;
+                  setStopping(true);
+                }}
+              >
+                {stopping ? "Stopping after this step…" : "Stop after this step"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {step === "run" && (
         <div className="notice-list">
           {results.map((r, i) => (
             <div key={i} className={`notice ${r.state === "failed" ? "bad" : ""}`}>
               <span>
-                {r.state === "done" ? "✅" : r.state === "failed" ? "❌" : r.state === "running" ? "⏳" : "·"}
+                {r.state === "done"
+                  ? "✅"
+                  : r.state === "failed"
+                    ? "❌"
+                    : r.state === "running"
+                      ? "⏳"
+                      : r.state === "skipped"
+                        ? "–"
+                        : "·"}
               </span>
               <div>
                 <div>{r.label}</div>
@@ -436,8 +672,13 @@ export function SetupNasWizard({ onClose, onDone }: { onClose: () => void; onDon
           ))}
           {failed && (
             <p className="modal-text" style={{ color: "var(--warn)" }}>
-              Stopped there. What was done before it is done and stays; fix the reason and finish the rest by hand from
-              the pages, or run this again for what is left.
+              Stopped there. What was done before it is done and stays. Fix the reason and run this again: it carries on
+              with the pool that exists and skips whatever is already in place.
+            </p>
+          )}
+          {stopped && !failed && (
+            <p className="modal-text" style={{ color: "var(--warn)" }}>
+              Stopped as asked. What was done stays; run this again to do the rest.
             </p>
           )}
           {finished && <p className="modal-text">All done. The Home page now has something to show.</p>}

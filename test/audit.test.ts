@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { _setPathsForTests, log, tail, type Entry } from "../server/audit.js";
+import { setPathsForTests, log, tail, type Entry } from "../server/audit.js";
 
 /**
  * The audit log is the thing that answers "who deleted the pool, and when".
@@ -27,7 +27,7 @@ const sampleAt = (ts: number, over: Partial<Entry> = {}): Entry => ({
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "eznas-audit-"));
   file = join(dir, "audit.jsonl");
-  _setPathsForTests(file);
+  setPathsForTests(file);
 });
 
 afterEach(() => {
@@ -47,7 +47,7 @@ describe("audit.log", () => {
 
   it("creates the containing directory if it does not exist", () => {
     const nested = join(dir, "sub", "sub2", "audit.jsonl");
-    _setPathsForTests(nested);
+    setPathsForTests(nested);
     log(sampleAt(1));
     expect(readFileSync(nested, "utf8")).toContain('"ts":1');
   });

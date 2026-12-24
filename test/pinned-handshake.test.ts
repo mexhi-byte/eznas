@@ -1,3 +1,4 @@
+import { createServer as createPlainServer } from "node:net";
 import { execFileSync } from "node:child_process";
 import { createServer, type Server } from "node:tls";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -75,7 +76,7 @@ describe("connectPinned", () => {
   it("accepts the peer whose certificate matches the pin", async () => {
     if (!available) return;
     const socket = await connectPinned(conn(fingerprint), 5000);
-    expect(socket.authorized || true).toBe(true);
+    expect(socket.destroyed).toBe(false);
     socket.destroy();
   });
 
@@ -98,5 +99,24 @@ describe("connectPinned", () => {
     if (!available) return;
     const socket = await connectPinned(conn(null), 5000);
     socket.destroy();
+  });
+
+  // A server added as ws:// speaks no TLS. Opening a TLS connection to it
+  // anyway is why uploads and previews failed on such a server.
+  it("opens a plain connection to a server added as ws://", async () => {
+    const plain = createPlainServer((socket) => socket.end("hello"));
+    await new Promise<void>((r) => plain.listen(0, "127.0.0.1", r));
+    const plainPort = (plain.address() as { port: number }).port;
+    try {
+      const socket = await connectPinned({
+        url: `ws://127.0.0.1:${plainPort}/api/current`,
+        fingerprint: null,
+      } as Connection);
+      const said = await new Promise<string>((r) => socket.once("data", (d: Buffer) => r(d.toString())));
+      expect(said).toBe("hello");
+      socket.destroy();
+    } finally {
+      await new Promise<void>((r) => plain.close(() => r()));
+    }
   });
 });

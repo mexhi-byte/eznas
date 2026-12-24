@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useIsAdmin } from "./role";
 import { del, post, put, useResource, when } from "./api";
 import { Card, Empty, ErrorBanner, Loading } from "./components";
 import { DangerConfirm, Field, Input, Modal, Select, useSubmit } from "./ui";
@@ -28,6 +29,7 @@ export function ConsoleUsersTab({ meUsername }: { meUsername: string }) {
   const [removing, setRemoving] = useState<ConsoleAccount | null>(null);
 
   const admins = (data ?? []).filter((a) => a.role === "admin").length;
+  const admin = useIsAdmin();
 
   return (
     <>
@@ -37,9 +39,15 @@ export function ConsoleUsersTab({ meUsername }: { meUsername: string }) {
         <span className="card-title">
           People who can sign in here. Administrators can change things; viewers can only look.
         </span>
-        <button className="btn primary" style={{ flex: "none", padding: "8px 16px" }} onClick={() => setEditing("new")}>
-          Add someone
-        </button>
+        {admin && (
+          <button
+            className="btn primary"
+            style={{ flex: "none", padding: "8px 16px" }}
+            onClick={() => setEditing("new")}
+          >
+            Add someone
+          </button>
+        )}
       </div>
 
       {error && <ErrorBanner>{error}</ErrorBanner>}
@@ -81,28 +89,33 @@ export function ConsoleUsersTab({ meUsername }: { meUsername: string }) {
                       )}
                     </td>
                     <td style={{ color: a.mfa ? "var(--ok)" : "var(--faint)" }}>
-                      {a.mfa ? `on · ${a.recoveryRemaining} codes left` : "off"}
+                      {a.mfa ? `✓ on · ${a.recoveryRemaining} codes left` : "off"}
                     </td>
                     <td style={{ color: "var(--muted)" }}>{a.lastSeen ? when(a.lastSeen) : "never"}</td>
                     <td>
                       <div className="row-actions">
-                        <button className="btn" onClick={() => setEditing(a)}>
-                          Edit
-                        </button>
-                        <button
-                          className="btn danger"
-                          disabled={a.username === meUsername || (a.role === "admin" && admins === 1)}
-                          title={
-                            a.username === meUsername
-                              ? "You cannot delete the account you are signed in with."
-                              : a.role === "admin" && admins === 1
-                                ? "This is the only administrator."
-                                : undefined
-                          }
-                          onClick={() => setRemoving(a)}
-                        >
-                          Delete
-                        </button>
+                        {/* A viewer may change their own password, and nothing else here. */}
+                        {(admin || a.username === meUsername) && (
+                          <button className="btn" onClick={() => setEditing(a)}>
+                            {admin ? "Edit" : "Change password"}
+                          </button>
+                        )}
+                        {admin && (
+                          <button
+                            className="btn danger"
+                            disabled={a.username === meUsername || (a.role === "admin" && admins === 1)}
+                            title={
+                              a.username === meUsername
+                                ? "You cannot delete the account you are signed in with."
+                                : a.role === "admin" && admins === 1
+                                  ? "This is the only administrator."
+                                  : undefined
+                            }
+                            onClick={() => setRemoving(a)}
+                          >
+                            Delete
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -139,8 +152,9 @@ export function ConsoleUsersTab({ meUsername }: { meUsername: string }) {
           name={removing.username}
           verb="Delete"
           onCancel={() => setRemoving(null)}
-          onConfirm={async () => {
-            await del(`/api/accounts/${removing.id}`);
+          onConfirm={async (confirm) => {
+            // The typed name travels with the request, for the server to check.
+            await del(`/api/accounts/${encodeURIComponent(removing.id)}`, { confirm });
             await reload();
           }}
           extra={
@@ -172,6 +186,7 @@ function AccountForm({
   const [currentPassword, setCurrentPassword] = useState("");
   const [role, setRole] = useState<"admin" | "viewer">(account?.role ?? "viewer");
   const [folders, setFolders] = useState((account?.folders ?? []).join("\n"));
+  const admin = useIsAdmin();
   // One folder to a line. Sent only for a viewer: an administrator is never
   // confined, and saying otherwise in the form would be a promise nobody keeps.
   const folderList =
@@ -183,8 +198,12 @@ function AccountForm({
       : [];
 
   const { busy, error, submit } = useSubmit(async () => {
-    if (account) {
-      await put(`/api/accounts/${account.id}`, {
+    if (account && !admin) {
+      // Their own password, and only that: the server refuses a viewer any
+      // other field, so none is sent.
+      await put(`/api/accounts/${encodeURIComponent(account.id)}`, { password, currentPassword });
+    } else if (account) {
+      await put(`/api/accounts/${encodeURIComponent(account.id)}`, {
         username,
         role,
         folders: folderList,
@@ -198,7 +217,9 @@ function AccountForm({
 
   const needCurrent = isMe && !!password;
   const ready =
-    username.trim().length >= 2 && (account ? true : password.length >= 8) && (!needCurrent || !!currentPassword);
+    username.trim().length >= 2 &&
+    (account && admin ? !password || password.length >= 8 : password.length >= 8) &&
+    (!needCurrent || !!currentPassword);
 
   return (
     <Modal
@@ -209,6 +230,7 @@ function AccountForm({
           : "They will sign in with this username and password."
       }
       onClose={onClose}
+      busy={busy}
       footer={
         <>
           <button className="btn" onClick={onClose} disabled={busy}>
@@ -221,7 +243,13 @@ function AccountForm({
       }
     >
       <Field label="Username">
-        <Input value={username} onChange={(e) => setUsername(e.target.value)} autoFocus autoComplete="off" />
+        <Input
+          value={username}
+          onChange={(e) => setUsername(e.target.value)}
+          autoFocus
+          autoComplete="off"
+          disabled={!admin}
+        />
       </Field>
 
       {needCurrent && (
@@ -245,21 +273,23 @@ function AccountForm({
         />
       </Field>
 
-      <Field
-        label="Can do"
-        hint={
-          onlyAdmin
-            ? "This is the only administrator, so the role cannot be changed."
-            : "A viewer sees every page but every change is refused — by the server, not just by hiding buttons."
-        }
-      >
-        <Select value={role} onChange={(e) => setRole(e.target.value as "admin" | "viewer")} disabled={onlyAdmin}>
-          <option value="admin">Everything</option>
-          <option value="viewer">View only</option>
-        </Select>
-      </Field>
+      {admin && (
+        <Field
+          label="Can do"
+          hint={
+            onlyAdmin
+              ? "This is the only administrator, so the role cannot be changed."
+              : "A viewer sees every page but every change is refused — by the server, not just by hiding buttons."
+          }
+        >
+          <Select value={role} onChange={(e) => setRole(e.target.value as "admin" | "viewer")} disabled={onlyAdmin}>
+            <option value="admin">Everything</option>
+            <option value="viewer">View only</option>
+          </Select>
+        </Field>
+      )}
 
-      {role === "viewer" && (
+      {admin && role === "viewer" && (
         <Field
           label="Folders they can open"
           hint={

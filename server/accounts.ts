@@ -1,9 +1,10 @@
 import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
-import { copyFileSync, existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { firstRunNotice, generatedPassword } from "./accounts-bootstrap.js";
 import { createHash } from "node:crypto";
 import { encrypt, decrypt } from "./store.js";
-import { dataFile, writeState } from "./paths.js";
+import { dataFile, keepAside, writeState } from "./paths.js";
+import { verifyStep } from "./totp.js";
 
 /**
  * Who may sign in to this console.
@@ -26,7 +27,13 @@ export interface Account {
   /** scrypt$<salt-hex>$<hash-hex> — never leaves this module. */
   hash: string;
   role: Role;
-  mfa: { enabled: boolean; secretEnc: string | null; recoveryHashes: string[] };
+  mfa: {
+    enabled: boolean;
+    secretEnc: string | null;
+    recoveryHashes: string[];
+    /** The thirty-second step of the last code accepted, so a code works once. */
+    lastStep?: number;
+  };
   createdAt: number;
   lastSeen: number | null;
   /**
@@ -100,7 +107,14 @@ function save(): void {
 export function init(legacyMfa?: Account["mfa"]): void {
   if (existsSync(FILE)) {
     try {
-      accounts = JSON.parse(readFileSync(FILE, "utf8"));
+      const parsed: unknown = JSON.parse(readFileSync(FILE, "utf8"));
+      // `null` and `{}` parse without complaint and are not accounts. The
+      // first crashed the start on `.length`; the second was taken for "no
+      // accounts yet" and a new admin was saved over the file.
+      if (!Array.isArray(parsed)) throw new Error("not a list of accounts");
+      accounts = (parsed as Account[]).filter((a) => a && typeof a.id === "string" && typeof a.hash === "string");
+      if (parsed.length && !accounts.length) throw new Error("no usable account in it");
+      for (const a of accounts) a.mfa ??= { enabled: false, secretEnc: null, recoveryHashes: [] };
     } catch (e) {
       /*
        * Kept, not overwritten. Starting empty means a first admin is created
@@ -108,13 +122,8 @@ export function init(legacyMfa?: Account["mfa"]): void {
        * away from readable, holding every account and second factor, would be
        * gone for good.
        */
-      const aside = `${FILE}.unreadable-${Date.now()}`;
-      try {
-        copyFileSync(FILE, aside);
-      } catch {
-        /* nothing more to be done about it here */
-      }
-      console.error(`[accounts] unreadable, starting empty. The old file was kept as ${aside}:`, e);
+      const aside = keepAside(FILE);
+      console.error(`[accounts] unreadable, starting empty.${aside ? ` The old file was kept as ${aside}:` : ""}`, e);
       accounts = [];
     }
   }
@@ -295,7 +304,44 @@ function requireStrong(password: string): void {
 
 /* --------------------------------------------------------------------- 2FA */
 
-export const mfaSecret = (a: Account): string | null => (a.mfa.secretEnc ? decrypt(a.mfa.secretEnc) : null);
+/**
+ * The second-factor secret, or null when there is none — or none that can be
+ * read. A secret encrypted under a key this console no longer has must not
+ * throw: the throw happened before recovery codes were looked at, so the one
+ * situation they exist for was the one they could not be used in.
+ */
+export const mfaSecret = (a: Account): string | null => {
+  if (!a.mfa.secretEnc) return null;
+  try {
+    return decrypt(a.mfa.secretEnc);
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Check an authenticator code for an account, and use it up.
+ *
+ * A code already accepted — or one from an earlier step than the last one
+ * accepted — is refused, so a code seen in transit cannot be sent again.
+ */
+export function checkTotp(id: string, code: string, now = Date.now()): boolean {
+  const account = byId(id);
+  if (!account) return false;
+  const secret = mfaSecret(account);
+  if (!secret) return false;
+  const step = verifyStep(secret, code, 1, now);
+  if (step === null) return false;
+  if (account.mfa.lastStep !== undefined && step <= account.mfa.lastStep) return false;
+  account.mfa.lastStep = step;
+  save();
+  return true;
+}
+
+/** A current code or an unused recovery code. Either proves the second factor. */
+export function checkSecondFactor(id: string, code: string): boolean {
+  return checkTotp(id, code) || consumeRecovery(id, code);
+}
 
 export function setMfa(id: string, secret: string | null, recovery: string[]): void {
   const account = byId(id);
@@ -303,22 +349,39 @@ export function setMfa(id: string, secret: string | null, recovery: string[]): v
   account.mfa = {
     enabled: !!secret,
     secretEnc: secret ? encrypt(secret) : null,
-    recoveryHashes: recovery.map(hashRecovery),
+    recoveryHashes: recovery.map((code) => hashRecovery(code)),
   };
   save();
 }
 
-const hashRecovery = (code: string): string =>
-  createHash("sha256")
-    .update(code.replace(/[^A-Z0-9]/gi, "").toUpperCase())
+const normalise = (code: string): string => code.replace(/[^A-Z0-9]/gi, "").toUpperCase();
+
+/** How recovery codes were stored before they were salted. Still recognised, never written. */
+const legacyRecoveryHash = (code: string): string => createHash("sha256").update(normalise(code)).digest("hex");
+
+/** `r2$<salt>$<sha256(salt:code)>` — salted, so one table does not crack every account's codes. */
+function hashRecovery(code: string, salt = randomBytes(12).toString("hex")): string {
+  const digest = createHash("sha256")
+    .update(`${salt}:${normalise(code)}`)
     .digest("hex");
+  return `r2$${salt}$${digest}`;
+}
+
+function recoveryMatches(stored: string, code: string): boolean {
+  const expected = stored.startsWith("r2$") ? hashRecovery(code, stored.split("$")[1] ?? "") : legacyRecoveryHash(code);
+  return expected.length === stored.length && timingSafeEqual(Buffer.from(expected), Buffer.from(stored));
+}
 
 /** Spend a recovery code. Used once, it stops working — that is the point. */
 export function consumeRecovery(id: string, code: string): boolean {
   const account = byId(id);
-  if (!account) return false;
-  const h = hashRecovery(code);
-  const idx = account.mfa.recoveryHashes.indexOf(h);
+  if (!account || normalise(code).length < 10) return false;
+  // Every stored code is compared, not just up to the first match, so the
+  // time taken says nothing about which one it was.
+  let idx = -1;
+  account.mfa.recoveryHashes.forEach((stored, i) => {
+    if (recoveryMatches(stored, code) && idx === -1) idx = i;
+  });
   if (idx === -1) return false;
   account.mfa.recoveryHashes.splice(idx, 1);
   save();

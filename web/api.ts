@@ -98,13 +98,15 @@ export interface Job {
  * appearing to have worked.
  */
 export function watchJob(jobId: number, onUpdate: (j: Job) => void): () => void {
-  let stop = false;
+  // An object, so the loop reads a value something else is seen to change.
+  const run = { stopped: false };
   let misses = 0;
   (async () => {
-    while (!stop) {
+    while (!run.stopped) {
       try {
         const j = await get<Job>(`/api/jobs/${jobId}`);
         misses = 0;
+        if (run.stopped) return;
         onUpdate(j);
         if (["SUCCESS", "FAILED", "ABORTED"].includes(j.state)) return;
       } catch (e) {
@@ -130,7 +132,7 @@ export function watchJob(jobId: number, onUpdate: (j: Job) => void): () => void 
     }
   })();
   return () => {
-    stop = true;
+    run.stopped = true;
   };
 }
 
@@ -142,45 +144,48 @@ export function watchJob(jobId: number, onUpdate: (j: Job) => void): () => void 
  */
 export function useResource<T>(path: string, intervalMs = 10_000) {
   const [data, setData] = useState<T | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
   /*
    * The path the hook is showing *now*. One shared "alive" flag was not enough:
    * changing the path re-armed it, so a slow answer for the old path arrived,
    * found the flag true and was shown under the new one. In the file browser
    * that was folder A's contents under folder B's name, with Upload and New
    * folder aimed at B.
+   *
+   * Everything below is remembered together with the path it was for, so
+   * "loading" and "error" are read off rather than reset by hand each time the
+   * path changes.
    */
   const current = useRef<string | null>(path);
   const [shownFor, setShownFor] = useState<string | null>(null);
+  const [failed, setFailed] = useState<{ path: string; message: string } | null>(null);
+  const [settled, setSettled] = useState<string | null>(null);
 
   const reload = useCallback(async () => {
     // An empty path means "not wanted yet" — cards that can show history only
     // fetch it once somebody asks for it.
-    if (!path) {
-      setLoading(false);
-      return;
-    }
+    if (!path) return;
     const asked = path;
     try {
       const next = await get<T>(asked);
       if (current.current !== asked) return;
       setData(next);
       setShownFor(asked);
-      setError(null);
+      setFailed(null);
     } catch (e) {
       if (current.current !== asked) return;
-      setError(e instanceof Error ? e.message : String(e));
+      setFailed({ path: asked, message: e instanceof Error ? e.message : String(e) });
     } finally {
-      if (current.current === asked) setLoading(false);
+      if (current.current === asked) setSettled(asked);
     }
   }, [path]);
 
   useEffect(() => {
     current.current = path;
-    setLoading(true);
-    setError(null);
-    void reload();
+    // Asked for in a microtask: the answer sets state, and an effect is no
+    // place to do that from directly.
+    queueMicrotask(() => {
+      if (current.current === path) void reload();
+    });
     const t = intervalMs ? setInterval(() => void reload(), intervalMs) : null;
     return () => {
       current.current = null;
@@ -188,8 +193,13 @@ export function useResource<T>(path: string, intervalMs = 10_000) {
     };
   }, [reload, intervalMs, path]);
 
-  // What was loaded for another path is not this path's data.
-  return { data: shownFor === path ? data : null, error, loading, reload };
+  return {
+    // What was loaded for another path is not this path's data.
+    data: shownFor === path ? data : null,
+    error: failed?.path === path ? failed.message : null,
+    loading: Boolean(path) && settled !== path,
+    reload,
+  };
 }
 
 export interface Realtime {
@@ -213,12 +223,14 @@ const HISTORY = 60;
 export function useRealtime() {
   const [now, setNow] = useState<Realtime | null>(null);
   const [live, setLive] = useState(false);
-  const history = useRef<{ cpu: number[]; mem: number[]; rx: number[]; tx: number[] }>({
+  // One object for the life of the hook, added to in place. State rather than
+  // a ref only so that it may be read while rendering.
+  const [history] = useState<{ cpu: number[]; mem: number[]; rx: number[]; tx: number[] }>(() => ({
     cpu: [],
     mem: [],
     rx: [],
     tx: [],
-  });
+  }));
 
   useEffect(() => {
     let source: EventSource | null = null;
@@ -228,9 +240,17 @@ export function useRealtime() {
       source = new EventSource(withConn("/api/stream"));
       source.onopen = () => setLive(true);
       source.onmessage = (ev) => {
-        const r: Realtime = JSON.parse(ev.data);
+        let r: Realtime;
+        try {
+          r = JSON.parse(ev.data) as Realtime;
+        } catch {
+          // A keep-alive or a cut-off frame: not a reading, and not a reason
+          // to take the page down.
+          return;
+        }
+        if (!r || typeof r !== "object") return;
         setNow(r);
-        const h = history.current;
+        const h = history;
         const push = (arr: number[], v: number) => {
           arr.push(v);
           if (arr.length > HISTORY) arr.shift();
@@ -262,9 +282,9 @@ export function useRealtime() {
       source?.close();
       if (retry) clearTimeout(retry);
     };
-  }, []);
+  }, [history]);
 
-  return { now, live, history: history.current };
+  return { now, live, history };
 }
 
 /* ------------------------------------------------------------ formatting */
@@ -303,6 +323,23 @@ export function when(ms: number | null | undefined): string {
   const hrs = Math.round(mins / 60);
   if (hrs < 24) return `${hrs}h ago`;
   return `${Math.round(hrs / 24)}d ago`;
+}
+
+/**
+ * The same moment as a date and time, for where "2d ago" is not enough.
+ *
+ * `when` rounds: thirty-six hours reads as "2d ago", which is no way to choose
+ * between two snapshots to roll back to. Shown beside it, or as a tooltip.
+ */
+export function whenExact(ms: number | null | undefined): string {
+  if (!ms) return "—";
+  return new Date(ms).toLocaleString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 }
 
 /** Capacity colouring, shared so every bar in the UI agrees on what "full" means. */

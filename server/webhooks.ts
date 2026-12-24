@@ -73,10 +73,19 @@ const headerSafe = (s: string): string =>
     .slice(0, 200) || "Notification";
 
 async function send(url: string, init: RequestInit): Promise<void> {
-  const res = await fetch(url, { ...init, signal: AbortSignal.timeout(12_000) });
+  // Redirects are not followed: the address that was validated is the address
+  // that is posted to.
+  const res = await fetch(url, { ...init, redirect: "manual", signal: AbortSignal.timeout(12_000) });
+  if (res.status >= 300 && res.status < 400) {
+    throw new Error(`The service answered ${res.status}, a redirect. Use the address it redirects to.`);
+  }
   if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`${res.status} ${res.statusText}${text ? ` — ${text.slice(0, 200)}` : ""}`);
+    // The status and nothing more. The body used to be quoted back, which made
+    // "test this webhook" a way to read the first 200 characters of whatever
+    // answers at any address the console can reach — a router's admin page, a
+    // cloud metadata service.
+    await res.body?.cancel().catch(() => undefined);
+    throw new Error(`The service answered ${res.status}${res.statusText ? ` ${res.statusText}` : ""}.`);
   }
 }
 
@@ -120,7 +129,9 @@ export async function deliver(hook: Webhook, p: Payload, name?: string): Promise
     }
 
     case "ntfy": {
-      const base = (hook.url || "https://ntfy.sh").replace(/\/+$/, "");
+      const problem = validate(hook);
+      if (problem) throw new Error(problem);
+      const base = (hook.url?.trim() || "https://ntfy.sh").replace(/\/+$/, "");
       if (!hook.topic) throw new Error("An ntfy webhook needs a topic.");
       await send(`${base}/${encodeURIComponent(hook.topic)}`, {
         method: "POST",
@@ -169,14 +180,22 @@ export function validate(h: Partial<Webhook>): string | null {
   }
   if (h.kind === "ntfy") {
     if (!h.topic?.trim()) return "An ntfy webhook needs a topic.";
+    // Optional — blank means ntfy.sh — but when given it is somewhere this
+    // console will POST to, and was the one address never checked.
+    if (h.url?.trim()) return httpUrlProblem(h.url.trim(), "The ntfy server");
     return null;
   }
   if (!h.url?.trim()) return "This needs the webhook URL.";
+  return httpUrlProblem(h.url.trim(), "That");
+}
+
+function httpUrlProblem(value: string, what: string): string | null {
   try {
-    const u = new URL(h.url);
-    if (u.protocol !== "https:" && u.protocol !== "http:") return "That is not an http or https URL.";
+    const u = new URL(value);
+    if (u.protocol !== "https:" && u.protocol !== "http:") return `${what} is not an http or https URL.`;
+    if (u.username || u.password) return `${what} address must not carry a username or password.`;
   } catch {
-    return "That is not a valid URL.";
+    return `${what} is not a valid URL.`;
   }
   return null;
 }

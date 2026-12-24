@@ -1,7 +1,8 @@
 import { useMemo, useState } from "react";
 import { bytes, del, post, put, useResource, when } from "./api";
 import { Card, Empty, ErrorBanner, Loading } from "./components";
-import { DangerConfirm, Field, Input, JobProgress, Modal, Select, Toggle, useSubmit } from "./ui";
+import { DangerConfirm, Field, Input, Modal, Select, Toggle, useSubmit } from "./ui";
+import { absolute, useJobs } from "./confirm-extras";
 
 /* -------------------------------------------------------------------- types */
 
@@ -35,6 +36,9 @@ interface Task {
   state: string | null;
 }
 
+/** Rows drawn before "show more". The whole list is still counted and filtered. */
+const SHOW_AT_ONCE = 300;
+
 /* --------------------------------------------------------------------- page */
 
 export function SnapshotsPage() {
@@ -56,15 +60,24 @@ export function SnapshotsPage() {
 }
 
 function SnapshotList() {
-  const { data, error, loading, reload } = useResource<Snapshot[]>("/api/snapshots", 60_000);
+  const {
+    data: listing,
+    error,
+    loading,
+    reload,
+  } = useResource<{ items: Snapshot[]; total: number; truncated: boolean }>("/api/snapshots?full=1", 60_000);
+  const data = listing?.items ?? null;
   const { data: datasets } = useResource<Dataset[]>("/api/datasets", 0);
   const [filter, setFilter] = useState("");
+  // Thousands of rows is what a NAS with hourly snapshots has. All of them are
+  // fetched, counted and searched; only this many are drawn at a time.
+  const [shown, setShown] = useState(SHOW_AT_ONCE);
   const [taking, setTaking] = useState(false);
   const [cloning, setCloning] = useState<Snapshot | null>(null);
   const [copying, setCopying] = useState<Snapshot | null>(null);
   const [rolling, setRolling] = useState<Snapshot | null>(null);
   const [removing, setRemoving] = useState<Snapshot | null>(null);
-  const [jobs, setJobs] = useState<Array<{ id: number; label: string }>>([]);
+  const { add: addJob, tray } = useJobs(() => void reload());
   const [failed, setFailed] = useState<string | null>(null);
 
   const rows = useMemo(() => {
@@ -100,7 +113,10 @@ function SnapshotList() {
             style={{ maxWidth: 220 }}
             placeholder="Filter…"
             value={filter}
-            onChange={(e) => setFilter(e.target.value)}
+            onChange={(e) => {
+              setFilter(e.target.value);
+              setShown(SHOW_AT_ONCE);
+            }}
           />
           <button className="btn primary" style={{ flex: "none", padding: "8px 16px" }} onClick={() => setTaking(true)}>
             Take snapshot
@@ -110,6 +126,12 @@ function SnapshotList() {
 
       {error && <ErrorBanner>{error}</ErrorBanner>}
       {failed && <ErrorBanner>{failed}</ErrorBanner>}
+      {listing?.truncated && (
+        <ErrorBanner>
+          This NAS has more snapshots than the console reads at once, so the list stops at {listing.total}. Older ones
+          exist and are not shown; the counts above cover only what is listed.
+        </ErrorBanner>
+      )}
 
       <Card>
         {loading && !data ? (
@@ -127,7 +149,7 @@ function SnapshotList() {
                 </tr>
               </thead>
               <tbody>
-                {rows.map((s) => (
+                {rows.slice(0, shown).map((s) => (
                   <tr key={s.name}>
                     <td className="mono" style={{ fontSize: 12.5 }}>
                       {s.dataset}
@@ -145,7 +167,10 @@ function SnapshotList() {
                       )}
                     </td>
                     <td className="num">{bytes(s.used)}</td>
-                    <td style={{ color: "var(--muted)" }}>{when(s.createdAt)}</td>
+                    <td style={{ color: "var(--muted)" }} title={absolute(s.createdAt)}>
+                      {absolute(s.createdAt)}
+                      <span style={{ opacity: 0.7 }}> · {when(s.createdAt)}</span>
+                    </td>
                     <td>
                       <div className="row-actions">
                         <button
@@ -186,6 +211,18 @@ function SnapshotList() {
                     </td>
                   </tr>
                 )}
+                {rows.length > shown && (
+                  <tr>
+                    <td colSpan={5} style={{ textAlign: "center" }}>
+                      <span style={{ color: "var(--muted)", marginRight: 12 }}>
+                        Showing the newest {shown} of {rows.length}. Filter by dataset to narrow it.
+                      </span>
+                      <button className="btn" style={{ flex: "none" }} onClick={() => setShown((n) => n + 500)}>
+                        Show 500 more
+                      </button>
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>
@@ -221,7 +258,7 @@ function SnapshotList() {
           onClose={() => setCopying(null)}
           onStarted={(jobId, label) => {
             setCopying(null);
-            setJobs((j) => [...j, { id: jobId, label }]);
+            addJob(jobId, label);
           }}
         />
       )}
@@ -241,27 +278,13 @@ function SnapshotList() {
           extra={
             <p className="modal-text" style={{ marginTop: 10 }}>
               The live dataset is not touched. What goes is the ability to get back to how it looked{" "}
-              {removing.createdAt ? when(removing.createdAt) : "when this was taken"}.
+              {removing.createdAt ? `on ${absolute(removing.createdAt)}` : "when this was taken"}.
             </p>
           }
         />
       )}
 
-      {!!jobs.length && (
-        <div className="job-tray">
-          {jobs.map((j) => (
-            <JobProgress
-              key={j.id}
-              jobId={j.id}
-              label={j.label}
-              onDone={() => {
-                void reload();
-                setTimeout(() => setJobs((all) => all.filter((x) => x.id !== j.id)), 8000);
-              }}
-            />
-          ))}
-        </div>
-      )}
+      {tray}
     </>
   );
 }
@@ -510,8 +533,10 @@ function RollBack({ snap, onClose, onDone }: { snap: Snapshot; onClose: () => vo
         <>
           <p className="modal-text" style={{ marginTop: 12 }}>
             <strong className="mono">{snap.dataset}</strong> goes back to how it looked{" "}
-            {snap.createdAt ? when(snap.createdAt) : "when this snapshot was taken"}. Every change made since is
-            discarded.
+            {snap.createdAt
+              ? `on ${absolute(snap.createdAt)} (${when(snap.createdAt)})`
+              : "when this snapshot was taken"}
+            . Every change made since is discarded.
           </p>
           <div style={{ marginTop: 10, display: "grid", gap: 8 }}>
             <Toggle checked={force} onChange={setForce} label="Unmount the dataset if something is using it" />
@@ -688,8 +713,8 @@ function ScheduleList() {
           name={removing.dataset}
           verb="Delete"
           onCancel={() => setRemoving(null)}
-          onConfirm={async () => {
-            await del(`/api/snapshot-tasks?id=${removing.id}`);
+          onConfirm={async (confirm) => {
+            await del(`/api/snapshot-tasks?id=${removing.id}`, { confirm });
             await reload();
           }}
           extra={

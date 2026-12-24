@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type ReactElement } from "react";
 import { ApiError, del, get, getConnection, post, put, setConnection, useResource } from "./api";
-import { Modal, Tabs } from "./ui";
+import { FailedJobs, Modal, Tabs } from "./ui";
 import { Icons, TAGLINE } from "./components";
 import { DatasetsPage, StoragePage } from "./storage";
 import { AppsPage } from "./apps";
@@ -18,6 +18,9 @@ import { CatalogPage } from "./catalog";
 import { FilesPage } from "./files-page";
 import { NetworkPage } from "./network";
 import { TerminalPage } from "./terminal";
+import { ErrorBoundary } from "./error-boundary";
+import { AdminContext } from "./role";
+import { LockGate } from "./credentials";
 
 /**
  * Named for what people want, not for how TrueNAS is organised.
@@ -65,26 +68,27 @@ const SUBS = {
 } as const;
 
 /** #/page/sub — so a reload, a bookmark and the back button all land right. */
+function readRoute(): [PageId, string] {
+  const [raw, s] = window.location.hash.replace(/^#\/?/, "").split("/");
+  // Bookmarks written before the sections were renamed still work.
+  const p = ({ overview: "home", storage: "drives", system: "people" } as Record<string, string>)[raw] ?? raw;
+  const page = (PAGES.some((x) => x.id === p) ? p : "home") as PageId;
+  return [page, s ?? ""];
+}
+
 function useHashRoute(): [PageId, string, (p: PageId, sub?: string) => void] {
-  const read = (): [PageId, string] => {
-    const [raw, s] = window.location.hash.replace(/^#\/?/, "").split("/");
-    // Bookmarks written before the sections were renamed still work.
-    const p = ({ overview: "home", storage: "drives", system: "people" } as Record<string, string>)[raw] ?? raw;
-    const page = (PAGES.some((x) => x.id === p) ? p : "home") as PageId;
-    return [page, s ?? ""];
-  };
-  const [state, setState] = useState<[PageId, string]>(read);
+  const [state, setState] = useState<[PageId, string]>(readRoute);
   useEffect(() => {
-    const onHash = () => setState(read());
+    const onHash = () => setState(readRoute());
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
   return [
     state[0],
     state[1],
-    (p, sub) => {
-      window.location.hash = sub ? `/${p}/${sub}` : `/${p}`;
-      setState([p, sub ?? ""]);
+    (p, tab) => {
+      window.location.hash = tab ? `/${p}/${tab}` : `/${p}`;
+      setState([p, tab ?? ""]);
     },
   ];
 }
@@ -148,7 +152,6 @@ export default function App() {
   }, [readSession]);
 
   if (authed === null) return <div className="login-wrap" />;
-  if (!authed || !me) return <Login build={build} onIn={() => void readSession()} />;
   /*
    * Nothing else until the generated password is replaced.
    *
@@ -156,17 +159,29 @@ export default function App() {
    * console render normally would be an interface where everything fails with
    * the same message. This asks once, in the one place it can be acted on.
    */
-  if (forced) return <ForcedPasswordChange account={forced} onDone={() => void readSession()} />;
-  return (
-    <Shell
-      me={me}
-      build={build}
-      onOut={() => {
-        setAuthed(false);
-        setMe(null);
-      }}
-    />
-  );
+  const screen =
+    !authed || !me ? (
+      <Login build={build} onIn={() => void readSession()} />
+    ) : forced ? (
+      <ForcedPasswordChange account={forced} onDone={() => void readSession()} />
+    ) : (
+      <AdminContext.Provider value={me.role === "admin"}>
+        <LockGate admin={me.role === "admin"}>
+          <Shell
+            me={me}
+            build={build}
+            onOut={() => {
+              setAuthed(false);
+              setMe(null);
+            }}
+          />
+        </LockGate>
+      </AdminContext.Provider>
+    );
+  // The outer boundary catches a throw in sign-in, the forced-password screen
+  // and the shell's own chrome; the one inside Shell handles the ordinary case
+  // of a single page breaking without hiding the rest of the console.
+  return <ErrorBoundary>{screen}</ErrorBoundary>;
 }
 
 /**
@@ -228,8 +243,16 @@ function ForcedPasswordChange({ account, onDone }: { account: { id: string; user
           New password again
           <input type="password" value={again} onChange={(e) => setAgain(e.target.value)} autoComplete="new-password" />
         </label>
-        {mismatch && <div className="login-error">Those two do not match.</div>}
-        {error && <div className="login-error">{error}</div>}
+        {mismatch && (
+          <div className="login-error" role="alert">
+            Those two do not match.
+          </div>
+        )}
+        {error && (
+          <div className="login-error" role="alert">
+            {error}
+          </div>
+        )}
         <button className="btn primary" type="submit" disabled={busy || !current || !next || next !== again}>
           {busy ? "Saving…" : "Set it and continue"}
         </button>
@@ -282,30 +305,46 @@ function Login({ build, onIn }: { build: Build | null; onIn: (me: Me) => void })
             <p>Sign in to continue</p>
           </div>
         </div>
-        <input
-          placeholder="Username"
-          autoFocus
-          autoComplete="username"
-          value={username}
-          onChange={(e) => setUsername(e.target.value)}
-        />
-        <input
-          type="password"
-          placeholder="Password"
-          autoComplete="current-password"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-        />
-        {needCode && (
+        <label className="login-field">
+          <span>Username</span>
           <input
-            placeholder="Six-digit code"
-            inputMode="numeric"
+            name="username"
             autoFocus
-            value={code}
-            onChange={(e) => setCode(e.target.value.replace(/[^0-9A-Za-z-]/g, "").slice(0, 12))}
+            autoComplete="username"
+            autoCapitalize="off"
+            spellCheck={false}
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
           />
+        </label>
+        <label className="login-field">
+          <span>Password</span>
+          <input
+            name="password"
+            type="password"
+            autoComplete="current-password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+        </label>
+        {needCode && (
+          <label className="login-field">
+            <span>Code from your authenticator, or a recovery code</span>
+            <input
+              name="code"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              autoFocus
+              value={code}
+              onChange={(e) => setCode(e.target.value.replace(/[^0-9A-Za-z-]/g, "").slice(0, 12))}
+            />
+          </label>
         )}
-        {error && <span className="err">{error}</span>}
+        {error && (
+          <span className="err" role="alert">
+            {error}
+          </span>
+        )}
         <button type="submit" disabled={busy || !username || !password}>
           {busy ? "Checking…" : "Sign in"}
         </button>
@@ -324,7 +363,7 @@ function Login({ build, onIn }: { build: Build | null; onIn: (me: Me) => void })
 function Shell({ me, build, onOut }: { me: Me; build: Build | null; onOut: () => void }) {
   const [page, sub, go] = useHashRoute();
   const [menu, setMenu] = useState(false);
-  const { data: alerts } = useResource<Array<unknown>>("/api/alerts", 60_000);
+  const { data: alerts } = useResource<NasAlert[]>("/api/alerts", 60_000);
   const { data: events, reload: reloadEvents } = useResource<Notice[]>("/api/events", 20_000);
   const { data: conns, reload: reloadConns } = useResource<Conn[]>("/api/connections", 60_000);
   // Skipping is for this tab only: a console with no server is a console
@@ -332,10 +371,36 @@ function Shell({ me, build, onOut }: { me: Me; build: Build | null; onOut: () =>
   const [skipSetup, setSkipSetup] = useState(() => sessionStorage.getItem("eznas:skip-setup") === "1");
   const { data: health } = useResource<{ connected: boolean; error: string | null }>("/api/health", 15_000);
   const [showNotifs, setShowNotifs] = useState(false);
+  const [outError, setOutError] = useState<string | null>(null);
+  const admin = me.role === "admin";
+  /*
+   * A viewer cannot mark notices seen on the server — that is a write, and it
+   * is refused — so the badge used to stay lit for good. For a viewer "seen"
+   * is remembered in this browser instead: everything raised before the bell
+   * was last opened.
+   */
+  const [seenAt, setSeenAt] = useState(() => Number(localStorage.getItem("tnui:notices-seen") ?? 0));
 
-  const unseen = (events ?? []).filter((e) => !e.seen).length;
-  const alertCount = alerts?.length ?? 0;
-  const active = conns?.find((c) => c.id === getConnection()) ?? conns?.find((c) => c.isDefault) ?? conns?.[0];
+  const unseen = (events ?? []).filter((e) => (admin ? !e.seen : e.at > seenAt)).length;
+  const nasAlerts = alerts ?? [];
+  const alertCount = nasAlerts.length;
+  /*
+   * The server this browser chose, if it still exists.
+   *
+   * The choice lives in localStorage and outlives the server it names: remove
+   * that server from another browser and every request here kept asking for
+   * it, failing with "No TrueNAS server is configured yet" while the sidebar
+   * showed the default as if it were in use.
+   */
+  const chosen = getConnection();
+  const stale = Boolean(conns && chosen && !conns.some((c) => c.id === chosen));
+  useEffect(() => {
+    if (!stale || !conns) return;
+    setConnection(null);
+    // Everything on screen was asked of a server that is gone; ask again.
+    if (conns.length) window.location.reload();
+  }, [stale, conns]);
+  const active = conns?.find((c) => c.id === chosen) ?? conns?.find((c) => c.isDefault) ?? conns?.[0];
 
   /*
    * The tabs this account may actually reach.
@@ -394,6 +459,7 @@ function Shell({ me, build, onOut }: { me: Me; build: Build | null; onOut: () =>
         {(conns?.length ?? 0) > 1 && (
           <select
             className="picker"
+            aria-label="Which server"
             value={active?.id ?? ""}
             onChange={(e) => {
               setConnection(e.target.value);
@@ -409,12 +475,13 @@ function Shell({ me, build, onOut }: { me: Me; build: Build | null; onOut: () =>
           </select>
         )}
 
-        <nav className="nav">
+        <nav className="nav" aria-label="Sections">
           {PAGES.map((p) => (
             <a
               key={p.id}
               href={`#/${p.id}`}
               className={page === p.id ? "active" : ""}
+              aria-current={page === p.id ? "page" : undefined}
               onClick={() => {
                 go(p.id);
                 setMenu(false);
@@ -428,14 +495,19 @@ function Shell({ me, build, onOut }: { me: Me; build: Build | null; onOut: () =>
 
         <div className="sidebar-foot">
           {health && !health.connected && (
-            <span className="pill bad" title={health.error ?? ""}>
-              NAS unreachable
+            <span className="pill bad" role="status" title={health.error ?? ""}>
+              ⚠ NAS unreachable
             </span>
           )}
           {active && (
             <a
               className="link-btn"
-              href={active.url.replace(/^wss?:/, "https:").replace(/\/api\/current$/, "")}
+              // The scheme the server was saved with: a NAS added as ws:// has
+              // no https page to open.
+              href={active.url
+                .replace(/^ws(s?):/, (_m, tls: string) => `http${tls}:`)
+                .replace(/\/api\/current\/?$/, "")
+                .replace(/\/websocket\/?$/, "")}
               target="_blank"
               rel="noreferrer"
               style={{ textAlign: "center" }}
@@ -458,11 +530,23 @@ function Shell({ me, build, onOut }: { me: Me; build: Build | null; onOut: () =>
               {build.channel ? ` · ${build.channel}` : ""}
             </a>
           )}
+          {outError && (
+            <span className="pill bad" role="alert" title={outError}>
+              Could not sign out
+            </span>
+          )}
           <button
             className="link-btn"
             onClick={async () => {
-              await post("/api/logout");
-              onOut();
+              setOutError(null);
+              try {
+                await post("/api/logout");
+                onOut();
+              } catch (e) {
+                // Still signed in: saying otherwise would leave the session
+                // open on a machine somebody believes they have left.
+                setOutError(e instanceof Error ? e.message : String(e));
+              }
             }}
           >
             Sign out
@@ -489,9 +573,17 @@ function Shell({ me, build, onOut }: { me: Me; build: Build | null; onOut: () =>
             className="menu-btn bell"
             onClick={() => {
               setShowNotifs(true);
-              void post("/api/events").then(() => reloadEvents());
+              if (admin) {
+                void post("/api/events")
+                  .then(() => reloadEvents())
+                  .catch(() => undefined);
+              } else {
+                const t = Date.now();
+                localStorage.setItem("tnui:notices-seen", String(t));
+                setSeenAt(t);
+              }
             }}
-            aria-label="Notifications"
+            aria-label={unseen + alertCount > 0 ? `Notifications, ${unseen + alertCount} to read` : "Notifications"}
             title="Alerts and disk notifications"
           >
             <svg
@@ -511,57 +603,68 @@ function Shell({ me, build, onOut }: { me: Me; build: Build | null; onOut: () =>
           </button>
         </div>
 
-        {page === "home" && <HomePage go={(p, sub) => go(p as PageId, sub)} />}
-        {page === "files" && <FilesPage />}
-        {page === "people" && <UsersPage />}
-        {page === "settings" && <SettingsPage me={me} />}
+        <FailedJobs />
 
-        {page === "drives" && (
-          <>
-            <Tabs tabs={SUBS.drives} active={subOf("drives") as "map"} onChange={(id) => go("drives", id)} />
-            {subOf("drives") === "map" && <DriveMapPage />}
-            {subOf("drives") === "pools" && <StoragePage />}
-            {subOf("drives") === "datasets" && <DatasetsPage />}
-            {subOf("drives") === "snapshots" && <SnapshotsPage />}
-            {subOf("drives") === "disks" && <DisksPage />}
-          </>
-        )}
+        <ErrorBoundary key={`${page}/${sub}`}>
+          {page === "home" && <HomePage go={(p, tab) => go(p as PageId, tab)} />}
+          {page === "files" && <FilesPage />}
+          {page === "people" && <UsersPage />}
+          {page === "settings" && <SettingsPage me={me} />}
 
-        {page === "apps" && (
-          <>
-            <Tabs tabs={SUBS.apps} active={subOf("apps") as "installed"} onChange={(id) => go("apps", id)} />
-            {subOf("apps") === "installed" && <AppsPage admin={me.role === "admin"} />}
-            {subOf("apps") === "catalog" && <CatalogPage />}
-          </>
-        )}
+          {page === "drives" && (
+            <>
+              <Tabs tabs={SUBS.drives} active={subOf("drives") as "map"} onChange={(id) => go("drives", id)} />
+              {subOf("drives") === "map" && <DriveMapPage />}
+              {subOf("drives") === "pools" && <StoragePage />}
+              {subOf("drives") === "datasets" && <DatasetsPage />}
+              {subOf("drives") === "snapshots" && <SnapshotsPage />}
+              {subOf("drives") === "disks" && <DisksPage />}
+            </>
+          )}
 
-        {page === "sharing" && (
-          <>
-            <Tabs tabs={SUBS.sharing} active={subOf("sharing") as "shares"} onChange={(id) => go("sharing", id)} />
-            {subOf("sharing") === "shares" && <SharesPage />}
-            {subOf("sharing") === "services" && <ServicesPage />}
-          </>
-        )}
+          {page === "apps" && (
+            <>
+              <Tabs tabs={SUBS.apps} active={subOf("apps") as "installed"} onChange={(id) => go("apps", id)} />
+              {subOf("apps") === "installed" && <AppsPage admin={me.role === "admin"} />}
+              {subOf("apps") === "catalog" && <CatalogPage />}
+            </>
+          )}
 
-        {page === "safety" && <SafetyPage />}
+          {page === "sharing" && (
+            <>
+              <Tabs tabs={SUBS.sharing} active={subOf("sharing") as "shares"} onChange={(id) => go("sharing", id)} />
+              {subOf("sharing") === "shares" && <SharesPage />}
+              {subOf("sharing") === "services" && <ServicesPage />}
+            </>
+          )}
 
-        {page === "advanced" && (
-          <>
-            <Tabs
-              tabs={tabsFor("advanced") as ReadonlyArray<{ id: "alerts"; label: string }>}
-              active={subOf("advanced") as "alerts"}
-              onChange={(id) => go("advanced", id)}
-            />
-            {subOf("advanced") === "alerts" && <AlertsPage />}
-            {subOf("advanced") === "network" && <NetworkPage />}
-            {subOf("advanced") === "terminal" && me.role === "admin" && <TerminalPage />}
-          </>
-        )}
+          {page === "safety" && <SafetyPage />}
+
+          {page === "advanced" && (
+            <>
+              <Tabs
+                tabs={tabsFor("advanced") as ReadonlyArray<{ id: "alerts"; label: string }>}
+                active={subOf("advanced") as "alerts"}
+                onChange={(id) => go("advanced", id)}
+              />
+              {subOf("advanced") === "alerts" && <AlertsPage />}
+              {subOf("advanced") === "network" && <NetworkPage />}
+              {subOf("advanced") === "terminal" && me.role === "admin" && <TerminalPage />}
+            </>
+          )}
+        </ErrorBoundary>
       </main>
 
       {showNotifs && (
         <Notifications
           events={events ?? []}
+          alerts={nasAlerts}
+          admin={admin}
+          seenAt={seenAt}
+          onAlerts={() => {
+            setShowNotifs(false);
+            go("advanced", "alerts");
+          }}
           onClose={() => setShowNotifs(false)}
           onCleared={() => void reloadEvents()}
         />
@@ -582,86 +685,148 @@ interface Notice {
   seen: boolean;
 }
 
+/** An alert TrueNAS itself raised, as /api/alerts lists it. */
+interface NasAlert {
+  uuid: string;
+  level: string;
+  text: string;
+  at: number;
+}
+
+const ago = (ms: number, now: number) => {
+  const m = Math.round((now - ms) / 60000);
+  if (m < 1) return "just now";
+  if (m < 60) return `${m}m ago`;
+  const h = Math.round(m / 60);
+  return h < 24 ? `${h}h ago` : `${Math.round(h / 24)}d ago`;
+};
+
+const LEVEL_WORD = { bad: "Problem", warn: "Warning", info: "Note" } as Record<string, string>;
+
 function Notifications({
   events,
+  alerts,
+  admin,
+  seenAt,
+  onAlerts,
   onClose,
   onCleared,
 }: {
   events: Notice[];
+  alerts: NasAlert[];
+  admin: boolean;
+  seenAt: number;
+  onAlerts: () => void;
   onClose: () => void;
   onCleared: () => void;
 }) {
   const [checking, setChecking] = useState(false);
-
-  const when = (ms: number) => {
-    const m = Math.round((Date.now() - ms) / 60000);
-    if (m < 1) return "just now";
-    if (m < 60) return `${m}m ago`;
-    const h = Math.round(m / 60);
-    return h < 24 ? `${h}h ago` : `${Math.round(h / 24)}d ago`;
-  };
+  const [clearing, setClearing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  // Read once when the dialog opens, so the ages do not shift under the reader.
+  const [now] = useState(() => Date.now());
 
   // Worst first, then newest: somebody opening this wants the problem, not the
   // most recent thing that happened to be logged.
   const rank = { bad: 0, warn: 1, info: 2 } as Record<string, number>;
   const sorted = [...events].sort((a, b) => (rank[a.level] ?? 3) - (rank[b.level] ?? 3) || b.at - a.at);
+  const serious = (level: string) => ["CRITICAL", "ERROR", "ALERT", "EMERGENCY"].includes(level);
 
   return (
     <Modal
       title="Notifications"
-      subtitle="Raised by this console, watching things TrueNAS does not alert on."
+      subtitle="What this console noticed, and the alerts TrueNAS itself has raised."
       onClose={onClose}
+      busy={checking || clearing}
       wide
       footer={
         <>
-          <button
-            className="btn"
-            style={{ marginRight: "auto", flex: "none" }}
-            disabled={checking}
-            onClick={async () => {
-              setChecking(true);
-              try {
-                await post("/api/events/check");
-                onCleared();
-              } finally {
-                setChecking(false);
-              }
-            }}
-          >
-            {checking ? "Checking…" : "Check now"}
-          </button>
-          <button
-            className="btn"
-            onClick={async () => {
-              await del("/api/events");
-              onCleared();
-              onClose();
-            }}
-          >
-            Clear all
-          </button>
-          <button className="btn primary" onClick={onClose}>
+          {admin && (
+            <button
+              className="btn"
+              style={{ marginRight: "auto", flex: "none" }}
+              disabled={checking || clearing}
+              onClick={async () => {
+                setChecking(true);
+                setError(null);
+                try {
+                  await post("/api/events/check");
+                  onCleared();
+                } catch (e) {
+                  setError(e instanceof Error ? e.message : String(e));
+                } finally {
+                  setChecking(false);
+                }
+              }}
+            >
+              {checking ? "Checking…" : "Check now"}
+            </button>
+          )}
+          {admin && sorted.length > 0 && (
+            <button
+              className="btn"
+              disabled={checking || clearing}
+              onClick={async () => {
+                setClearing(true);
+                setError(null);
+                try {
+                  await del("/api/events");
+                  onCleared();
+                  onClose();
+                } catch (e) {
+                  setError(e instanceof Error ? e.message : String(e));
+                  setClearing(false);
+                }
+              }}
+            >
+              {clearing ? "Clearing…" : "Clear all"}
+            </button>
+          )}
+          <button className="btn primary" onClick={onClose} disabled={checking || clearing}>
             Close
           </button>
         </>
       }
     >
-      {sorted.length === 0 ? (
+      {error && (
+        <div className="error-banner" role="alert">
+          {error}
+        </div>
+      )}
+      {sorted.length === 0 && alerts.length === 0 ? (
         <p className="modal-text">
           Nothing to report. Pools, space, temperatures, drive errors, apps and scrubs are checked every minute.
         </p>
       ) : (
         <div className="notice-list">
+          {alerts.map((a) => (
+            <div key={`nas-${a.uuid}`} className={`notice ${serious(a.level) ? "bad" : ""}`}>
+              <span aria-hidden="true">{serious(a.level) ? "🔴" : "🟡"}</span>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontWeight: 600 }}>{serious(a.level) ? "Problem" : "Warning"} from TrueNAS</div>
+                <div style={{ color: "var(--muted)", marginTop: 2 }}>{a.text}</div>
+                <div className="stat-foot">
+                  TrueNAS alert{a.at ? ` · ${ago(a.at, now)}` : ""} ·{" "}
+                  <button className="link-btn" style={{ display: "inline", padding: 0 }} onClick={onAlerts}>
+                    open Alerts
+                  </button>
+                </div>
+              </div>
+            </div>
+          ))}
           {sorted.map((e) => (
             <div key={e.id} className={`notice ${e.level === "bad" ? "bad" : ""}`}>
-              <span>{e.level === "bad" ? "🔴" : e.level === "warn" ? "🟡" : "🔵"}</span>
+              <span aria-hidden="true">{e.level === "bad" ? "🔴" : e.level === "warn" ? "🟡" : "🔵"}</span>
               <div style={{ flex: 1, minWidth: 0 }}>
-                <div style={{ fontWeight: 600 }}>{e.title}</div>
+                <div style={{ fontWeight: 600 }}>
+                  <span className="sr-only">{LEVEL_WORD[e.level] ?? "Note"}: </span>
+                  {e.title}
+                </div>
                 <div style={{ color: "var(--muted)", marginTop: 2 }}>{e.detail}</div>
                 <div className="stat-foot">
                   {e.category}
-                  {e.server ? ` · ${e.server}` : ""} · {when(e.at)}
-                  {!e.seen && " · new"}
+                  {e.server ? ` · ${e.server}` : ""} · {ago(e.at, now)}
+                  {(admin ? !e.seen : e.at > seenAt) && " · new"}
                 </div>
               </div>
             </div>
