@@ -50,7 +50,7 @@ copy to another pool, and scheduled snapshots with retention.
 between folders, and set who can use a folder. **Upload** by dragging files in, with progress, a
 transfer rate and cancel; a name that already exists asks before anything is overwritten. **Search**
 the whole pool for a file when you cannot remember which folder it is in, streaming results as they
-are found. Deleted items go to a per-pool **recycle bin**, which is a folder in the listing rather
+are found. Deleted items go to a per-dataset **recycle bin**, which is a folder in the listing rather
 than a button, and putting something back asks where: its original place, a new name, or a folder
 you choose.
 

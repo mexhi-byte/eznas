@@ -314,7 +314,7 @@ const RECYCLE_SCRIPT = [
 export const recycleCommand = (from: string, to: string): string =>
   `sh -c ${shellQuote(RECYCLE_SCRIPT)} recycle ${shellQuote(from)} ${shellQuote(to)}`;
 
-/** Empty a bin. Confined to a path ending in /.recycle by the caller. */
+/** Empty a bin, or a folder inside one. Confined to a path at or under a /.recycle by the caller. */
 export const emptyBinCommand = (bin: string): string =>
   `sh -c ${shellQuote('rm -rf -- "$1"/* "$1"/.[!.]* 2>/dev/null; exit 0')} empty ${shellQuote(bin)}`;
 
