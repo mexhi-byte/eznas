@@ -22,6 +22,19 @@ Anything that does is called out under **Changed** or **Upgrading**.
   dropped when its error counters go back to zero, so new errors are news.
 - **Stopping, restarting or updating an app from the console raised "app
   stopped".** The console no longer reports what you just asked it to do.
+- **Running `install.sh` on a NAS where EzNAS was installed as a Custom App
+  made every saved server unreadable.** The app keeps its own key beside its
+  data; the script saw no env file, took it for a new install and wrote a new
+  `SESSION_SECRET`, which overrides that key. It also printed a first password
+  for an account that already had a different one. The script now recognises a
+  data folder that has been used: it writes no password and no new secret, and
+  carries over a `SESSION_SECRET` the running container was given.
+
+  **If this already happened to you** — saved servers stopped connecting after
+  you ran the script — remove the `SESSION_SECRET` line from
+  `/mnt/<pool>/eznas/eznas.env` and run the script again. The script now
+  points this out when it sees both a secret in the env file and a key in the
+  data folder. API keys you re-entered in between will need entering once more.
 
 ## 1.1.0 — 2026-12-12
 
