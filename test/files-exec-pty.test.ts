@@ -212,7 +212,7 @@ describe.skipIf(!usable)("the command runner on a real terminal", () => {
       capture: true,
     });
     const read = readBounded(result.output, 10);
-    expect(read.ok).toBe(true);
+    expect(read.ok, `the shell printed: ${JSON.stringify(result).slice(0, 1500)}`).toBe(true);
     expect(read.paths).toHaveLength(10);
     expect(read.cut).toBe("count");
 
