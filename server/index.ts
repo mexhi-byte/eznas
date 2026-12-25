@@ -156,6 +156,11 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     }
     const body = await bodyOf(req);
     const name = accountKey(body.username);
+    // For the audit line: a sign-in arrives with no session, so without this
+    // the log said somebody signed in (or failed to) and never who.
+    (res as { auditName?: string }).auditName = String(name)
+      .replace(/[^\x20-\x7e]/g, "?")
+      .slice(0, 64);
     if (byAccount.blocked(name)) {
       json(res, 429, { error: "Too many attempts. Try again in a few minutes." });
       return true;
@@ -447,8 +452,8 @@ const server = createServer(async (req, res) => {
    * is a 400, a destroyed pool is a 200. Reads are not recorded: the point is
    * "who changed what", not "who looked at what", and the log would fill with
    * sidebar polling in a week. The session is read from the request cookie, so
-   * a successful /api/login shows up with no account attached — the request
-   * had none when it arrived.
+   * /api/login has no account attached — the request had none when it
+   * arrived — and carries the name that was tried instead.
    */
   const method = req.method ?? "GET";
   if (url.pathname.startsWith("/api/") && method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
@@ -458,7 +463,7 @@ const server = createServer(async (req, res) => {
       audit.log({
         ts: Date.now(),
         accountId: who?.id ?? null,
-        username: who?.username ?? null,
+        username: who?.username ?? (res as { auditName?: string }).auditName ?? null,
         method,
         path: url.pathname,
         status: res.statusCode,

@@ -38,7 +38,7 @@ describe("uploadTo", () => {
   it("delivers the file to a server without TLS, and asks for no file mode", async () => {
     await uploadTo(nas, conn, "/mnt/tank/a.txt", Readable.from([Buffer.from("hello")]), 5);
     const got = received.at(-1)!;
-    expect(got.auth).toBe("Bearer token-123");
+    expect(got.auth).toBe("Token token-123");
     expect(got.body).toContain('"params":["/mnt/tank/a.txt",{}]');
     expect(got.body).toContain("\r\n\r\nhello\r\n--");
   });

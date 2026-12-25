@@ -20,19 +20,22 @@ import { connectPinned, httpBase, requestFor } from "./pinned.js";
  * Refuse anything that would break out of the Content-Disposition header.
  *
  * A quote ends the filename parameter early and lets the remainder be read as
- * further header parameters; a line break ends the header itself. Neither is
- * legal in a name this console will ever have listed, so refusing costs
- * nothing. The slash is refused separately: the folder is decided by the
+ * further header parameters, so it is escaped; a line break ends the header
+ * itself and is refused. The slash is refused separately: the folder is decided by the
  * caller, and a name containing one would move the target.
  */
 function safeName(name: string): string {
   if (!name || name === "." || name === "..") {
     throw new Error("That file name cannot be used.");
   }
-  if (/["\r\n\0/]/.test(name)) {
-    throw new Error("That file name cannot be used: it contains a quote, a slash or a line break.");
+  if (/[\r\n\0/]/.test(name)) {
+    throw new Error("That file name cannot be used: it contains a slash or a line break.");
   }
-  return name;
+  // A double quote is a legal file name character and people do use it. It is
+  // written the way browsers write it in this header, %22, so it cannot end
+  // the parameter; where the file lands is decided by the path in the data
+  // part, which is JSON and carries the name exactly.
+  return name.replace(/"/g, "%22");
 }
 
 export interface UploadEnvelope {
@@ -150,7 +153,9 @@ export async function uploadTo(
         headers: {
           "content-type": contentType,
           "content-length": String(contentLength),
-          authorization: `Bearer ${token}`,
+          // "Token", not "Bearer": to TrueNAS a Bearer credential is an API key, and
+          // a one-time token sent as one is refused with "Invalid API key".
+          authorization: `Token ${token}`,
         },
       },
       (res) => {

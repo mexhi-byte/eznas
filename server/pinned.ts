@@ -1,7 +1,12 @@
 import { connect, type TLSSocket, type PeerCertificate } from "node:tls";
 import { connect as connectPlain, type Socket } from "node:net";
-import { request as httpRequest } from "node:http";
-import { request as httpsRequest } from "node:https";
+import {
+  Agent as HttpAgent,
+  request as httpRequest,
+  type ClientRequest,
+  type IncomingMessage,
+  type RequestOptions,
+} from "node:http";
 import type { WebSocket } from "ws";
 import type { Connection } from "./store.js";
 
@@ -32,9 +37,33 @@ export function httpBase(conn: Connection): URL {
   return new URL(conn.url.replace(/^ws/, "http").replace(/\/api\/current$/, ""));
 }
 
-/** `http.request` or `https.request`, whichever this server speaks. */
-export const requestFor = (conn: Connection): typeof httpsRequest =>
-  httpBase(conn).protocol === "https:" ? httpsRequest : (httpRequest as typeof httpsRequest);
+/**
+ * An HTTP request written down a socket that `connectPinned` already opened
+ * and checked.
+ *
+ * This used to be `https.request` with `createConnection` and `agent: false`.
+ * Node only honours `createConnection` when no agent is in play, and
+ * `agent: false` is an agent — a fresh default one — so the request quietly
+ * opened its own TLS connection, with ordinary CA checking, and failed on
+ * every self-signed NAS: no upload, preview or download worked against a real
+ * TrueNAS. The verified socket is now the only one the request can get: an
+ * agent whose single job is to hand it over. The socket already speaks TLS
+ * (or does not, for ws://), so the plain HTTP client is the right one for both.
+ */
+export const requestFor =
+  (_conn: Connection) =>
+  (
+    options: RequestOptions & { createConnection: () => TLSSocket | Socket },
+    onResponse: (res: IncomingMessage) => void,
+  ): ClientRequest => {
+    const { createConnection, agent: _ignored, protocol: _protocol, ...rest } = options;
+    class OneSocket extends HttpAgent {
+      override createConnection(): Socket {
+        return createConnection() as Socket;
+      }
+    }
+    return httpRequest({ ...rest, protocol: "http:", agent: new OneSocket({ keepAlive: false }) }, onResponse);
+  };
 
 /**
  * Open a verified connection, or fail having sent nothing.

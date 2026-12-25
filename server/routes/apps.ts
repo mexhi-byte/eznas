@@ -161,6 +161,32 @@ export async function handleAppRoutes(ctx: NasRouteContext): Promise<boolean> {
     }
   }
 
+  /*
+   * Where apps keep their data.
+   *
+   * A fresh NAS has no pool chosen for apps, and until one is every install
+   * fails with "No pool configured for Docker", which could only be fixed
+   * from the TrueNAS screen.
+   */
+  if (path === "/api/apps/pool") {
+    if (method === "GET") {
+      const [cfg, pools] = await Promise.all([
+        nas.call<{ pool?: string | null }>("docker.config"),
+        nas.call<Array<{ name: string }>>("pool.query"),
+      ]);
+      json(res, 200, { pool: cfg?.pool ?? null, pools: pools.map((p) => p.name) });
+      return true;
+    }
+    if (method === "PUT") {
+      const b = await bodyOf(req);
+      const pool = str(b, "pool");
+      const pools = await nas.call<Array<{ name: string }>>("pool.query");
+      if (!pools.some((p) => p.name === pool)) throw new Error(`There is no pool called ${pool}.`);
+      json(res, 200, { jobId: await nas.startJob("docker.update", [{ pool }]) });
+      return true;
+    }
+  }
+
   if (path === "/api/apps" && method === "POST") {
     const b = await bodyOf(req);
     json(res, 200, {

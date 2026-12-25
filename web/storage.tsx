@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import { bytes, del, level, post, useResource, when } from "./api";
+import { useEffect, useMemo, useState } from "react";
+import { bytes, del, get, level, post, useResource, when } from "./api";
 import { Bar, Card, Empty, ErrorBanner, Loading, Pill } from "./components";
 import { DangerConfirm, Field, Input, Modal, Select, Toggle, useSubmit } from "./ui";
 import { forecastLine, useJobs, type PoolForecast } from "./confirm-extras";
@@ -37,6 +37,7 @@ function Glance({ label, value, sub, bad }: { label: string; value: string; sub:
 export function StoragePage() {
   const { data, error, loading, reload } = useResource<PoolSummary[]>("/api/pools", 30_000);
   const [creating, setCreating] = useState(false);
+  const [importing, setImporting] = useState(false);
   const [exporting, setExporting] = useState<PoolSummary | null>(null);
   // Slow-moving, so asked for rarely; absent is fine and simply shows nothing.
   const { data: forecasts } = useResource<PoolForecast[]>("/api/storage/forecast", 600_000);
@@ -66,10 +67,28 @@ export function StoragePage() {
           <h1>Pools</h1>
           <div className="page-sub">How the drives are grouped, and when each group was last checked.</div>
         </div>
-        <button className="btn primary" style={{ flex: "none", padding: "8px 16px" }} onClick={() => setCreating(true)}>
-          Create pool
-        </button>
+        <div style={{ display: "flex", gap: 8, flex: "none" }}>
+          <button className="btn" style={{ flex: "none", padding: "8px 16px" }} onClick={() => setImporting(true)}>
+            Import a pool
+          </button>
+          <button
+            className="btn primary"
+            style={{ flex: "none", padding: "8px 16px" }}
+            onClick={() => setCreating(true)}
+          >
+            Create pool
+          </button>
+        </div>
       </div>
+      {importing && (
+        <ImportPool
+          onClose={() => setImporting(false)}
+          onStarted={(jobId, name) => {
+            setImporting(false);
+            addJob(jobId, `Importing ${name}`);
+          }}
+        />
+      )}
 
       {error && <ErrorBanner>{error}</ErrorBanner>}
       {actionError && <ErrorBanner>{actionError}</ErrorBanner>}
@@ -413,6 +432,69 @@ interface Dataset {
 }
 
 /** Order two dataset names as a tree walk would: parent, then its children, then its next sibling. */
+interface ImportablePool {
+  name: string;
+  guid: string;
+  status: string;
+  hostname: string | null;
+}
+
+/**
+ * Bring back a pool the NAS can see on its drives but is not using: one that
+ * was disconnected here, or drives moved over from another machine.
+ */
+function ImportPool({ onClose, onStarted }: { onClose: () => void; onStarted: (jobId: number, name: string) => void }) {
+  const [found, setFound] = useState<ImportablePool[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    get<ImportablePool[]>("/api/pools/importable")
+      .then((rows) => live && setFound(rows))
+      .catch((e: unknown) => live && setError(e instanceof Error ? e.message : String(e)));
+    return () => {
+      live = false;
+    };
+  }, []);
+  async function bring(p: ImportablePool) {
+    setBusy(p.guid);
+    setError(null);
+    try {
+      const { jobId } = await post<{ jobId: number }>("/api/pools/import", { guid: p.guid });
+      onStarted(jobId, p.name);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setBusy(null);
+    }
+  }
+  return (
+    <Modal title="Import a pool" onClose={onClose}>
+      <p style={{ marginTop: 0 }}>
+        Pools that are on this server&apos;s drives but not in use. Importing one brings its folders and files back as
+        they were; nothing on the drives is erased.
+      </p>
+      {error && <ErrorBanner>{error}</ErrorBanner>}
+      {!found && !error && <Loading />}
+      {found && found.length === 0 && (
+        <Empty>
+          No pool is waiting to be imported. If you just plugged drives in, give them a minute and look again.
+        </Empty>
+      )}
+      {found?.map((p) => (
+        <div key={p.guid} style={{ display: "flex", alignItems: "center", gap: 12, padding: "8px 0" }}>
+          <div style={{ flex: 1 }}>
+            <strong>{p.name}</strong> <Pill state={p.status}>{p.status.toLowerCase()}</Pill>
+            {p.hostname && <div className="page-sub">last used on {p.hostname}</div>}
+          </div>
+          <button className="btn primary" disabled={busy !== null} onClick={() => void bring(p)}>
+            {busy === p.guid ? "Importing…" : "Import"}
+          </button>
+        </div>
+      ))}
+    </Modal>
+  );
+}
+
 export function byPath(a: string, b: string): number {
   const x = a.split("/");
   const y = b.split("/");

@@ -106,7 +106,11 @@ export const epochMs = (v: unknown): number | null => {
 
 export const sval = (v: unknown): string | null => {
   if (typeof v === "string") return v;
-  if (v && typeof v === "object" && "value" in v) return String((v as { value: unknown }).value);
+  if (v && typeof v === "object" && "value" in v) {
+    // A property that is unset arrives as {value: null}; "null" is not a value.
+    const value = (v as { value: unknown }).value;
+    return value === null || value === undefined ? null : String(value);
+  }
   return null;
 };
 

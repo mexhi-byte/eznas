@@ -698,6 +698,17 @@ const filterBy = <T extends Record<string, unknown>>(rows: T[], filters: unknown
 
 let nextId = 5000;
 const job = () => ++nextId;
+/** The pool apps live on; the demo NAS has one chosen. */
+let dockerPool: string | null = "tank";
+/** What a finished job answered with, for the few whose result the console reads. */
+const jobResults = new Map<number, unknown>();
+const jobWith = (result: unknown) => {
+  const id = job();
+  jobResults.set(id, result);
+  return id;
+};
+/** Pools taken out with `pool.export` and not destroyed: what `pool.import_find` then reports. */
+const exportedPools: Array<(typeof pools)[number]> = [];
 
 /** API keys the mock accepts: the one it starts with, and any made by `api_key.create`. */
 const apiKeys: Array<{ id: number; name: string; username: string; key: string; expires_at: null }> = [
@@ -757,11 +768,16 @@ const handlers: Record<string, (p: Params) => unknown> = {
         state: "SUCCESS",
         progress: { percent: 100, description: "Done" },
         error: null,
-        result: null,
+        result: jobResults.get(id) ?? null,
       },
     ];
   },
   "core.resize_shell": () => true,
+  "docker.config": () => ({ id: 1, pool: dockerPool, dataset: dockerPool ? `${dockerPool}/ix-apps` : null }),
+  "docker.update": (p) => {
+    dockerPool = String((arg<{ pool?: unknown }>(p, 0) ?? {}).pool ?? "") || null;
+    return job();
+  },
   "system.info": () => ({
     version: "25.04.2",
     hostname: "demo-nas",
@@ -778,9 +794,35 @@ const handlers: Record<string, (p: Params) => unknown> = {
   "pool.query": (p) => filterBy(pools, p[0]),
   "pool.create": () => job(),
   "pool.scrub": () => job(),
-  "pool.export": () => job(),
+  // As the real NAS: a disconnected pool leaves the list and, unless it was
+  // destroyed, waits on its drives to be found and imported again.
+  "pool.export": (p) => {
+    const i = pools.findIndex((x) => x.id === Number(arg<number>(p, 0)));
+    if (i >= 0) {
+      const [gone] = pools.splice(i, 1);
+      if ((arg<{ destroy?: boolean }>(p, 1) ?? {}).destroy !== true) exportedPools.push(gone);
+    }
+    return job();
+  },
+  "pool.import_find": () =>
+    jobWith(
+      exportedPools.map((x) => ({ name: x.name, guid: `90000000${x.id}`, status: "ONLINE", hostname: "demo-nas" })),
+    ),
+  "pool.import_pool": (p) => {
+    const guid = String((arg<{ guid?: unknown }>(p, 0) ?? {}).guid ?? "");
+    const i = exportedPools.findIndex((x) => `90000000${x.id}` === guid);
+    if (i < 0) throw new Error("[ENOENT] pool_import.guid: pool not found");
+    pools.push(...exportedPools.splice(i, 1));
+    return job();
+  },
   "pool.offline": () => true,
-  "pool.replace": () => job(),
+  // As the real middleware does: the new drive is named by identifier, and a
+  // bare device name is "not found".
+  "pool.replace": (p) => {
+    const disk = String((p[1] as { disk?: unknown } | undefined)?.disk ?? "");
+    if (!disk.startsWith("{")) throw new Error(`[ENOENT] options.disk: Disk '${disk}' not found.`);
+    return job();
+  },
   "pool.dataset.query": (p) => filterBy(datasets, p[0]),
   "pool.dataset.create": (p) => ({
     ...dataset(String((arg<Record<string, unknown>>(p, 0) ?? {}).name ?? "tank/new"), 0, 12 * TiB),
@@ -917,6 +959,7 @@ const handlers: Record<string, (p: Params) => unknown> = {
       .filter((d) => !d.pool)
       .map((d) => ({
         ...d,
+        identifier: `{serial}${(d as { serial?: string }).serial ?? d.name}`,
         imported_zpool: null,
         exported_zpool: null,
         partitions: [],
@@ -1271,6 +1314,35 @@ function api(ws: WebSocket): void {
         authed = handlers[method](params) === true;
         return reply(authed);
       }
+      if (method === "auth.login_with_token") {
+        authed = typeof params[0] === "string" && params[0].length > 0;
+        return reply(authed);
+      }
+      // An app's log stream, as the real NAS serves it: one event per line.
+      if (authed && method === "core.subscribe" && String(params[0]).startsWith("app.container_log_follow:")) {
+        let n = 0;
+        const collection = String(params[0]);
+        const lines = setInterval(() => {
+          if (ws.readyState !== ws.OPEN) return clearInterval(lines);
+          n++;
+          ws.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              method: "collection_update",
+              params: {
+                msg: "added",
+                collection,
+                fields: {
+                  timestamp: new Date().toISOString().replace("T", " "),
+                  data: `[info] request handled in ${(Math.random() * 40 + 3).toFixed(1)}ms (mock log line ${n})\n`,
+                },
+              },
+            }),
+          );
+        }, 700);
+        ws.on("close", () => clearInterval(lines));
+        return reply("mock-subscription");
+      }
       if (!authed) return fail("Not authenticated");
       if (method === "core.subscribe" && params[0] === "reporting.realtime" && !subscribed) {
         subscribed = setInterval(() => {
@@ -1298,7 +1370,6 @@ function api(ws: WebSocket): void {
 /** A pretend shell: a prompt, echo, and for the app console a stream of log lines. */
 function shell(ws: WebSocket): void {
   let ready = false;
-  let logs: ReturnType<typeof setInterval> | null = null;
   // The script the console is spelling out, a base64 line at a time.
   let spelled = "";
   ws.on("message", (raw) => {
@@ -1326,23 +1397,17 @@ function shell(ws: WebSocket): void {
     }
     if (!ready) {
       ready = true;
-      let command = "";
+      let inApp = false;
       try {
-        command = String(JSON.parse(text)?.options?.command ?? "");
+        const options = JSON.parse(text)?.options ?? {};
+        // As the real endpoint: an app and a container mean `docker exec`;
+        // any other command is ignored and a login shell starts.
+        inApp = Boolean(options.app_name && options.container_id);
       } catch {
         /* a keystroke before the handshake; ignore */
       }
       ws.send(JSON.stringify({ msg: "connected", id: "mock-session" }));
-      if (command.startsWith("docker logs")) {
-        let n = 0;
-        logs = setInterval(() => {
-          if (ws.readyState !== ws.OPEN) return;
-          n++;
-          ws.send(
-            `${new Date().toISOString()} [info] request handled in ${(Math.random() * 40 + 3).toFixed(1)}ms (mock log line ${n})\r\n`,
-          );
-        }, 700);
-      } else if (command.startsWith("docker exec")) {
+      if (inApp) {
         ws.send("root@container:/# ");
       } else {
         ws.send("\r\nThis is the EzNAS mock. Nothing you type here runs anywhere.\r\ndemo-nas$ ");
@@ -1352,9 +1417,6 @@ function shell(ws: WebSocket): void {
     if (text.startsWith('{"resize"')) return;
     // Echo, with a new prompt on Enter.
     ws.send(text === "\r" ? "\r\ndemo-nas$ " : text);
-  });
-  ws.on("close", () => {
-    if (logs) clearInterval(logs);
   });
 }
 

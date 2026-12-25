@@ -83,11 +83,23 @@ export async function handleSnapshotRoutes(ctx: NasRouteContext): Promise<boolea
       if (!id) throw new Error("Which snapshot?");
       const b = await bodyOf(req);
       confirmed(b, id);
-      json(
-        res,
-        200,
-        await nas.call("zfs.snapshot.delete", [id, { recursive: b.recursive === true, defer: b.defer === true }]),
-      );
+      try {
+        json(
+          res,
+          200,
+          await nas.call("zfs.snapshot.delete", [id, { recursive: b.recursive === true, defer: b.defer === true }]),
+        );
+      } catch (e) {
+        // What the NAS says here is about an option nobody on this page set.
+        const m = /has dependent clones: (.+?)\s*$/m.exec(e instanceof Error ? e.message : "");
+        if (m) {
+          throw new Error(
+            `${id} cannot be deleted yet: ${m[1]} was made from it and still depends on it. Delete that folder first, or keep the snapshot.`,
+            { cause: e },
+          );
+        }
+        throw e;
+      }
       return true;
     }
   }
@@ -99,18 +111,33 @@ export async function handleSnapshotRoutes(ctx: NasRouteContext): Promise<boolea
     // force unmounts whatever is using the dataset; recursive_clones also
     // destroys clones that depend on newer snapshots. Both are opt-in because
     // either one silently throws away more than the operator asked for.
-    json(
-      res,
-      200,
-      await nas.call("zfs.snapshot.rollback", [
-        id,
-        {
-          force: b.force === true,
-          recursive: b.newer === true,
-          recursive_clones: b.clones === true,
-        },
-      ]),
-    );
+    try {
+      json(
+        res,
+        200,
+        await nas.call("zfs.snapshot.rollback", [
+          id,
+          {
+            force: b.force === true,
+            recursive: b.newer === true,
+            recursive_clones: b.clones === true,
+          },
+        ]),
+      );
+    } catch (e) {
+      const text = e instanceof Error ? e.message : "";
+      if (/more recent snapshots or bookmarks exist/.test(text)) {
+        const newer = text
+          .split("\n")
+          .map((l) => l.trim())
+          .filter((l) => l.includes("@") && !l.startsWith("[") && !l.startsWith("use "));
+        throw new Error(
+          `There are newer snapshots than ${id}${newer.length ? ` (${newer.join(", ")})` : ""}. Going back this far deletes them; choose “also delete newer snapshots” to do that.`,
+          { cause: e },
+        );
+      }
+      throw e;
+    }
     return true;
   }
 

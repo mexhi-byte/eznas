@@ -679,7 +679,17 @@ export async function handleConsoleRoutes(ctx: ConsoleRouteContext): Promise<boo
 
   if (path === "/api/connections") {
     if (method === "GET") {
-      json(res, 200, store.all().map(store.publicView));
+      // A viewer needs to know which servers there are and whether they
+      // answer, and the address for links to apps. The certificate pin and
+      // what the API key may do are the administrator's business.
+      json(
+        res,
+        200,
+        store
+          .all()
+          .map(store.publicView)
+          .map((c) => (me.role === "admin" ? c : { ...c, fingerprint: null, keyInfo: null, hasSudo: false })),
+      );
       return true;
     }
     if (method === "POST") {

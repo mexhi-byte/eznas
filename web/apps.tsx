@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { del, post, useResource } from "./api";
+import { del, post, put, useResource } from "./api";
 import { Empty, ErrorBanner, Icons, Loading, Pill } from "./components";
 import { AppDetailsModal } from "./app-details";
 import { DangerConfirm, JobProgress } from "./ui";
@@ -56,6 +56,58 @@ function AppIcon({ app }: { app: App }) {
         <img src={app.icon!} alt="" loading="lazy" onError={() => setBroken(true)} />
       ) : (
         app.title.slice(0, 1).toUpperCase()
+      )}
+    </div>
+  );
+}
+
+/**
+ * A fresh NAS has no pool chosen for apps, and every install fails until one
+ * is. Shown only then; choosing takes the NAS about a minute.
+ */
+function AppsPoolNotice() {
+  const { data, reload } = useResource<{ pool: string | null; pools: string[] }>("/api/apps/pool", 60_000);
+  const [pool, setPool] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  if (!data || data.pool) return null;
+  const chosen = pool || data.pools[0] || "";
+  async function choose() {
+    setBusy(true);
+    setProblem(null);
+    try {
+      await put("/api/apps/pool", { pool: chosen });
+      // The NAS sets Docker up in the background; look again until it has.
+      for (let i = 0; i < 30; i++) {
+        await new Promise((r) => setTimeout(r, 4000));
+        reload();
+      }
+    } catch (e) {
+      setProblem(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="card" style={{ padding: 16, marginBottom: 16 }}>
+      <strong>Apps need somewhere to live</strong>
+      <div className="page-sub" style={{ margin: "4px 0 10px" }}>
+        {data.pools.length
+          ? "No pool has been chosen for apps yet, so nothing can be installed. Pick the pool apps should keep their data on."
+          : "Apps keep their data on a pool, and this server has none yet. Create a pool first."}
+      </div>
+      {problem && <ErrorBanner>{problem}</ErrorBanner>}
+      {data.pools.length > 0 && (
+        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <select value={chosen} onChange={(e) => setPool(e.target.value)} disabled={busy} aria-label="Pool for apps">
+            {data.pools.map((p) => (
+              <option key={p}>{p}</option>
+            ))}
+          </select>
+          <button className="btn primary" disabled={busy} onClick={() => void choose()}>
+            {busy ? "Setting up…" : `Use ${chosen} for apps`}
+          </button>
+        </div>
       )}
     </div>
   );
@@ -119,6 +171,7 @@ export function AppsPage({ admin = true }: { admin?: boolean }) {
       </div>
 
       {error && <ErrorBanner>{error}</ErrorBanner>}
+      {admin && <AppsPoolNotice />}
       {failed && <ErrorBanner>{failed}</ErrorBanner>}
       {loading && !data && <Loading rows={4} />}
 

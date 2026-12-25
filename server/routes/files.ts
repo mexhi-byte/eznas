@@ -376,6 +376,9 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
     if (method === "GET") {
       const asked = tidyPath(underMnt(url.searchParams.get("path") || "/mnt"));
       requireAllowed(ctx.me, asked);
+      // The same answer the folder listing gives: outside the account's
+      // folders is refused, not answered with an empty bin and its path.
+      if (scope.length) visibleEntries(scope, asked, []);
       const mounts = await datasetMounts(nas);
       const bin = binForFolder(asked, mounts);
       if (!bin) {

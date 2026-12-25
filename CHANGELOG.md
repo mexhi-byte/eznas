@@ -79,6 +79,32 @@ fixes were run against the mock, the unit tests and the browser test.
 
 ### Fixed
 
+Found by running every feature against a real TrueNAS 25.04.2 (see
+docs/AUDIT-2026-12.md, "Live test"):
+
+- **Uploads, previews and downloads failed on a NAS with a self-signed
+  certificate**: the pinned socket was never used, and the upload token was
+  sent as `Bearer` where the NAS wants `Token`.
+- **Replacing a failed drive failed** with "Disk 'sdd' not found": the NAS
+  wants the drive's identifier, not its device name.
+- **"This drive is not empty" never fired on a real NAS**: partitions are only
+  reported when asked for (`join_partitions`).
+- **App logs and app shell opened a shell on the NAS itself.** The NAS ignores
+  a free-form shell command; both now use what it provides (its log stream,
+  and `docker exec` by app and container).
+- **The terminal started at 0×0**: the first size the page sends was lost.
+- Creating a cloud credential echoed the secret key back to the browser.
+- Folders showed `keyFormat: "null"` and no "referenced" size; the memory chart
+  drew 100% for seconds the NAS was off; raw ZFS errors on rollback and on
+  deleting a snapshot with clones are now plain sentences.
+- A file name with a double quote can be uploaded.
+- A scoped viewer asking for another folder's recycle bin is refused; viewers
+  no longer see the certificate pin or what the API key may do.
+- Sign-in rows in the audit log carry the name that was tried.
+- The console starts from any working directory, and a build run from source
+  calls itself "source", not "demo".
+
+
 - **The recycle bin always opened empty**, so nothing deleted could be put
   back or purged from the console. It opens from its row, restores to the
   place it reports, and no longer renames a file whose own name ends in a
@@ -144,6 +170,10 @@ fixes were run against the mock, the unit tests and the browser test.
   starts; `npm start` reads `.env`.
 
 ### Added
+
+- **Import a pool** on the Pools page: pools on the drives that are not in
+  use (disconnected here, or moved from another machine) can be brought back.
+- **Choose the pool for apps** from the Apps page when the NAS has none set.
 
 - **A mail server for the console itself** (Settings → Notifications). With
   it, an outage of your only NAS is mailed while it lasts, instead of through

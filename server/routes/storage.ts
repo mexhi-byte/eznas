@@ -113,7 +113,7 @@ export async function handleStorageRoutes(ctx: NasRouteContext): Promise<boolean
       // Checked against the NAS's own list, not the browser's: the drives must
       // still be unused, the name typed back, and any drive that holds
       // something acknowledged by name.
-      const details = await nas.call<{ unused?: UnusedDisk[] }>("disk.details");
+      const details = await nas.call<{ unused?: UnusedDisk[] }>("disk.details", [{ join_partitions: true }]);
       const { name, disks } = checkPoolCreate(b, details.unused ?? []);
       const layout = String(b.layout ?? "STRIPE").toUpperCase();
       if (!["STRIPE", "MIRROR", "RAIDZ1", "RAIDZ2", "RAIDZ3"].includes(layout)) {
@@ -138,7 +138,7 @@ export async function handleStorageRoutes(ctx: NasRouteContext): Promise<boolean
   // What to build from the drives not in any pool, in words a first-time
   // owner can weigh: space, and how many drives may die.
   if (path === "/api/pools/layouts" && method === "GET") {
-    const details = await nas.call<{ unused?: UnusedDisk[] }>("disk.details");
+    const details = await nas.call<{ unused?: UnusedDisk[] }>("disk.details", [{ join_partitions: true }]);
     const free = (details.unused ?? []).map((d) => ({
       name: d.name,
       size: d.size,
@@ -166,6 +166,41 @@ export async function handleStorageRoutes(ctx: NasRouteContext): Promise<boolean
         ...forecast(history(`${scope}:${p.name}`), p.size, Date.now()),
       })),
     );
+    return true;
+  }
+
+  /*
+   * Pools the NAS can see on its drives but is not using.
+   *
+   * A pool that was disconnected (or came in on drives from another machine)
+   * could only be brought back from the TrueNAS screen. Looking is a job on
+   * the NAS that reads every drive's label, so it is asked for, not polled.
+   */
+  if (path === "/api/pools/importable" && method === "GET") {
+    const found = await nas.runJob("pool.import_find", [], 120_000);
+    if (found.state !== "SUCCESS") throw new Error(found.error ?? "The NAS could not look for pools to import.");
+    const rows = Array.isArray(found.result) ? (found.result as Array<Record<string, unknown>>) : [];
+    json(
+      res,
+      200,
+      rows.map((r) => ({
+        name: String(r.name ?? ""),
+        guid: String(r.guid ?? ""),
+        status: String(r.status ?? ""),
+        hostname: typeof r.hostname === "string" ? r.hostname : null,
+      })),
+    );
+    return true;
+  }
+  if (path === "/api/pools/import" && method === "POST") {
+    const b = await bodyOf(req);
+    const guid = str(b, "guid");
+    // Only a pool the NAS itself just reported; the guid is not taken on trust.
+    const found = await nas.runJob("pool.import_find", [], 120_000);
+    const rows = Array.isArray(found.result) ? (found.result as Array<Record<string, unknown>>) : [];
+    const row = rows.find((r) => String(r.guid) === guid);
+    if (!row) throw new Error("That pool is not waiting to be imported. Look again and choose one from the list.");
+    json(res, 200, { jobId: await nas.startJob("pool.import_pool", [{ guid }]), name: String(row.name ?? "") });
     return true;
   }
 
@@ -213,6 +248,7 @@ export async function handleStorageRoutes(ctx: NasRouteContext): Promise<boolean
               "used",
               "available",
               "referenced",
+              "usedbydataset",
               "quota",
               "compressratio",
               "mountpoint",
@@ -236,7 +272,9 @@ export async function handleStorageRoutes(ctx: NasRouteContext): Promise<boolean
           keyFormat: sval(d.key_format) ?? sval(d.keyformat),
           used: num(d.used),
           available: num(d.available),
-          referenced: num(d.referenced),
+          // The NAS leaves `referenced` out of a filtered query; what the dataset
+          // itself holds is the figure the page wants either way.
+          referenced: num(d.referenced) ?? num(d.usedbydataset),
           quota: num(d.quota),
           compression: sval(d.compressratio),
           mountpoint: d.mountpoint,

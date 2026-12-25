@@ -32,7 +32,7 @@ export async function handleDiskRoutes(ctx: NasRouteContext): Promise<boolean> {
      * has four drives or forty.
      */
     const [details, temps, pools, testResults] = await Promise.all([
-      nas.call<{ used: DiskRow[]; unused: DiskRow[] }>("disk.details"),
+      nas.call<{ used: DiskRow[]; unused: DiskRow[] }>("disk.details", [{ join_partitions: true }]),
       readTemperatures(nas),
       nas.call<PoolRow[]>("pool.query").catch(() => [] as PoolRow[]),
       nas.call<Array<Record<string, unknown>>>("smart.test.results").catch(() => [] as Array<Record<string, unknown>>),
@@ -90,7 +90,7 @@ export async function handleDiskRoutes(ctx: NasRouteContext): Promise<boolean> {
     // retaste makes the NAS re-read every disk's label, which is how a drive
     // hot-plugged after boot becomes visible without a reboot.
     await nas.call("disk.retaste", [[]]).catch(() => nas.call("disk.retaste"));
-    const details = await nas.call<{ unused: DiskRow[] }>("disk.details");
+    const details = await nas.call<{ unused: DiskRow[] }>("disk.details", [{ join_partitions: true }]);
     json(res, 200, {
       unused: (details.unused ?? []).map((d) => ({ name: d.name, model: d.model, size: d.size, serial: d.serial })),
     });
@@ -130,7 +130,7 @@ export async function handleDiskRoutes(ctx: NasRouteContext): Promise<boolean> {
     const current = async () => {
       const [pools, details, disks] = await Promise.all([
         nas.call<PoolRow[]>("pool.query", [[["name", "=", poolName]]]),
-        nas.call<{ unused?: SpareRow[] }>("disk.details"),
+        nas.call<{ unused?: SpareRow[] }>("disk.details", [{ join_partitions: true }]),
         nas.call<Array<Record<string, unknown>>>("disk.query"),
       ]);
       const pool = pools[0];
@@ -189,7 +189,7 @@ export async function handleDiskRoutes(ctx: NasRouteContext): Promise<boolean> {
       // retaste makes the NAS re-read every disk's label, which is how a drive
       // plugged in after boot becomes visible without a reboot.
       await nas.call("disk.retaste", [[]]).catch(() => nas.call("disk.retaste"));
-      const details = await nas.call<{ unused?: SpareRow[] }>("disk.details");
+      const details = await nas.call<{ unused?: SpareRow[] }>("disk.details", [{ join_partitions: true }]);
       json(res, 200, { spare: (details.unused ?? []).map(spareOf) });
       return true;
     }
@@ -218,7 +218,9 @@ export async function handleDiskRoutes(ctx: NasRouteContext): Promise<boolean> {
           poolId,
           {
             label,
-            disk,
+            // The NAS names the new drive by identifier here (`{serial}WD-…`);
+            // given `sdd` it answers "Disk 'sdd' not found".
+            disk: target.identifier || disk,
             force: Boolean(prior) && b.force === true,
             preserve_settings: true,
           },
@@ -264,6 +266,8 @@ interface SpareRow {
   type?: string;
   exported_zpool?: string | null;
   partitions?: unknown[];
+  /** What `pool.replace` wants: `{serial}…`, not the device name. */
+  identifier?: string;
 }
 
 export interface PoolMember {
@@ -365,7 +369,9 @@ async function identifierOf(nas: TrueNas, name: string): Promise<string> {
 async function diskHealthOf(nas: TrueNas, name: string) {
   const [rows, details, temps, pools] = await Promise.all([
     nas.call<Array<Record<string, unknown>>>("disk.query", [[["name", "=", name]]]),
-    nas.call<{ used?: Array<Record<string, unknown>>; unused?: Array<Record<string, unknown>> }>("disk.details"),
+    nas.call<{ used?: Array<Record<string, unknown>>; unused?: Array<Record<string, unknown>> }>("disk.details", [
+      { join_partitions: true },
+    ]),
     readTemperatures(nas),
     nas.call<PoolRow[]>("pool.query"),
   ]);

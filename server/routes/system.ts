@@ -84,7 +84,13 @@ export async function handleSystemRoutes(ctx: NasRouteContext): Promise<boolean>
     const step = Math.max(1, Math.ceil(graph.data.length / BUCKETS));
     const points: Array<{ t: number; v: number[] }> = [];
     for (let i = 0; i < graph.data.length; i += step) {
-      const slice = graph.data.slice(i, i + step).filter((row) => row.every((n) => n !== null));
+      const slice = graph.data
+        .slice(i, i + step)
+        .filter((row) => row.every((n) => n !== null))
+        // A second the NAS was not running for comes back as zero, not as a
+        // gap. For memory that is "none available", which drew every stretch
+        // before the last boot as 100% used.
+        .filter((row) => metric !== "memory" || Number(row[1]) > 0);
       if (!slice.length) continue;
       const at = slice[0][0];
       const v = keep.map((k) => {

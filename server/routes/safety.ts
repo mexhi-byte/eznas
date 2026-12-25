@@ -226,12 +226,19 @@ export async function handleSafetyRoutes(ctx: NasRouteContext): Promise<boolean>
     };
     if (!wanted[provider]) throw new Error(`"provider" must be one of ${Object.keys(wanted).join(", ")}.`);
     for (const k of wanted[provider]) if (!optStr(attrs, k)) throw new Error(`"${k}" is required for ${provider}.`);
-    json(res, 200, {
-      id: await nas
-        .call("cloudsync.credentials.create", [{ name: str(b, "name"), provider: { type: provider, ...attrs } }])
-        // 25.04 takes provider as an object; older middleware took the type and attributes apart.
-        .catch(() => nas.call("cloudsync.credentials.create", [{ name: str(b, "name"), provider, attributes: attrs }])),
-    });
+    const made = await nas
+      .call<Record<string, unknown>>("cloudsync.credentials.create", [
+        { name: str(b, "name"), provider: { type: provider, ...attrs } },
+      ])
+      // 25.04 takes provider as an object; older middleware took the type and attributes apart.
+      .catch(() =>
+        nas.call<Record<string, unknown>>("cloudsync.credentials.create", [
+          { name: str(b, "name"), provider, attributes: attrs },
+        ]),
+      );
+    // The NAS answers with the whole record, secret key included. The browser
+    // just sent that key; it does not need it read back.
+    json(res, 200, { id: { id: made?.id, name: made?.name, provider } });
     return true;
   }
   if (path === "/api/safety/cloud" && method === "POST") {
