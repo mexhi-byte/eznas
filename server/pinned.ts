@@ -1,5 +1,5 @@
 import { connect, type TLSSocket, type PeerCertificate } from "node:tls";
-import { connect as connectPlain, type Socket } from "node:net";
+import { connect as connectPlain, isIP, type Socket } from "node:net";
 import {
   Agent as HttpAgent,
   request as httpRequest,
@@ -66,6 +66,20 @@ export const requestFor =
   };
 
 /**
+ * The name to ask for in the TLS handshake, or none when the NAS was added by
+ * address.
+ *
+ * A server name is a host name; an IP address is not one, and Node says so
+ * with a deprecation warning (DEP0123) each time it is handed one — on every
+ * start, for the many consoles whose NAS is `192.168.…`. The certificate is
+ * checked by fingerprint either way, so nothing is lost by not asking.
+ */
+export function serverNameFor(hostname: string): string | undefined {
+  // A URL writes an IPv6 address in brackets; the address is what is inside.
+  return isIP(hostname.replace(/^\[|\]$/g, "")) ? undefined : hostname;
+}
+
+/**
  * Open a verified connection, or fail having sent nothing.
  *
  * A server with no pin saved connects unverified — that is the documented
@@ -107,7 +121,7 @@ export function connectPinned(conn: Connection, timeoutMs = 30_000): Promise<TLS
       {
         host: base.hostname,
         port,
-        servername: base.hostname,
+        servername: serverNameFor(base.hostname),
         // Verification is by fingerprint below, not by CA — see the comment at
         // the top of this file. The check is the next thing that happens.
         rejectUnauthorized: false,

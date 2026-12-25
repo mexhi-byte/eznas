@@ -56,15 +56,22 @@ export function previousContents(d: UnusedDisk): string | null {
 export function checkPoolCreate(
   body: Record<string, unknown>,
   unused: UnusedDisk[],
-): { name: string; disks: string[] } {
+): { name: string; disks: string[]; spares: string[] } {
   const name = str(body, "name");
   const disks = Array.isArray(body.disks) ? body.disks.map(String) : [];
+  // A hot spare sits idle until a member fails and is then written over, so
+  // it is held to everything a data drive is, and cannot be one as well.
+  const spares = Array.isArray(body.spares) ? body.spares.map(String) : [];
   if (!disks.length) throw new Error("Select at least one disk.");
-  if (new Set(disks).size !== disks.length) throw new Error("A drive is listed twice.");
+  if (new Set(disks).size !== disks.length || new Set(spares).size !== spares.length) {
+    throw new Error("A drive is listed twice.");
+  }
+  const both = spares.find((s) => disks.includes(s));
+  if (both) throw new Error(`${both} cannot be both a spare and one of the pool's own drives.`);
   confirmed(body, name);
   const byName = new Map(unused.map((d) => [d.name, d]));
   const overwrite = new Set(Array.isArray(body.overwrite) ? body.overwrite.map(String) : []);
-  for (const disk of disks) {
+  for (const disk of [...disks, ...spares]) {
     const d = byName.get(disk);
     if (!d) throw new Error(`${disk} is not an unused drive on this NAS. Reload and choose again.`);
     const prior = previousContents(d);
@@ -72,7 +79,32 @@ export function checkPoolCreate(
       throw new Error(`${disk} is not empty. ${prior} Tick it to confirm it may be erased.`);
     }
   }
-  return { name, disks };
+  return { name, disks, spares };
+}
+
+/**
+ * One dataset, as the list shows it. Creating or changing one answers with
+ * the same row, not with everything the NAS knows about it.
+ */
+function datasetRow(d: Record<string, unknown> | null) {
+  d ??= {};
+  return {
+    id: d.id,
+    name: d.name,
+    pool: d.pool,
+    type: d.type,
+    encrypted: d.encrypted,
+    locked: d.locked === true,
+    keyFormat: sval(d.key_format) ?? sval(d.keyformat),
+    used: num(d.used),
+    available: num(d.available),
+    // The NAS leaves `referenced` out of a filtered query; what the dataset
+    // itself holds is the figure the page wants either way.
+    referenced: num(d.referenced) ?? num(d.usedbydataset),
+    quota: num(d.quota),
+    compression: sval(d.compressratio),
+    mountpoint: d.mountpoint,
+  };
 }
 
 /** At most one usage sample per pool in this long; the trend is in months. */
@@ -114,7 +146,7 @@ export async function handleStorageRoutes(ctx: NasRouteContext): Promise<boolean
       // still be unused, the name typed back, and any drive that holds
       // something acknowledged by name.
       const details = await nas.call<{ unused?: UnusedDisk[] }>("disk.details", [{ join_partitions: true }]);
-      const { name, disks } = checkPoolCreate(b, details.unused ?? []);
+      const { name, disks, spares } = checkPoolCreate(b, details.unused ?? []);
       const layout = String(b.layout ?? "STRIPE").toUpperCase();
       if (!["STRIPE", "MIRROR", "RAIDZ1", "RAIDZ2", "RAIDZ3"].includes(layout)) {
         throw new Error(`"${layout}" is not a layout this console builds.`);
@@ -126,7 +158,7 @@ export async function handleStorageRoutes(ctx: NasRouteContext): Promise<boolean
             // One vdev of the requested type. Mixed-width topologies are a real
             // need but not one a form can express safely, so they stay in the
             // TrueNAS UI rather than being half-supported here.
-            topology: { data: [{ type: layout, disks }] },
+            topology: { data: [{ type: layout, disks }], ...(spares.length ? { spares } : {}) },
             allow_duplicate_serials: false,
           },
         ]),
@@ -262,23 +294,7 @@ export async function handleStorageRoutes(ctx: NasRouteContext): Promise<boolean
       json(
         res,
         200,
-        rows.map((d) => ({
-          id: d.id,
-          name: d.name,
-          pool: d.pool,
-          type: d.type,
-          encrypted: d.encrypted,
-          locked: d.locked === true,
-          keyFormat: sval(d.key_format) ?? sval(d.keyformat),
-          used: num(d.used),
-          available: num(d.available),
-          // The NAS leaves `referenced` out of a filtered query; what the dataset
-          // itself holds is the figure the page wants either way.
-          referenced: num(d.referenced) ?? num(d.usedbydataset),
-          quota: num(d.quota),
-          compression: sval(d.compressratio),
-          mountpoint: d.mountpoint,
-        })),
+        rows.map((d) => datasetRow(d)),
       );
       return true;
     }
@@ -292,17 +308,28 @@ export async function handleStorageRoutes(ctx: NasRouteContext): Promise<boolean
         payload.volsize = Number(b.volsize ?? 0);
         payload.sparse = b.sparse === true;
       }
-      // A folder that can be locked. Passphrase rather than a key file,
+      // A folder that can be locked. Passphrase unless asked otherwise,
       // because a passphrase is something a household can keep and a hex
       // key on the same disks as the data protects nothing.
+      //
+      // "key" is the other kind: the NAS makes a key and keeps it, so the
+      // folder opens by itself at every start. That protects a drive that is
+      // sold or sent back, not a NAS that is carried off whole, and the key
+      // has to be exported and kept or the data dies with the boot disk.
       if (b.encrypt === true) {
-        const passphrase = str(b, "passphrase");
-        if (passphrase.length < 8) throw new Error("A passphrase needs at least 8 characters.");
+        const kind = b.encryptWith === undefined ? "passphrase" : String(b.encryptWith);
+        if (kind !== "passphrase" && kind !== "key") throw new Error('"encryptWith" must be passphrase or key.');
         payload.encryption = true;
         payload.inherit_encryption = false;
-        payload.encryption_options = { generate_key: false, passphrase, algorithm: "AES-256-GCM" };
+        if (kind === "key") {
+          payload.encryption_options = { generate_key: true, algorithm: "AES-256-GCM" };
+        } else {
+          const passphrase = str(b, "passphrase");
+          if (passphrase.length < 8) throw new Error("A passphrase needs at least 8 characters.");
+          payload.encryption_options = { generate_key: false, passphrase, algorithm: "AES-256-GCM" };
+        }
       }
-      json(res, 200, await nas.call("pool.dataset.create", [payload]));
+      json(res, 200, datasetRow(await nas.call<Record<string, unknown> | null>("pool.dataset.create", [payload])));
       return true;
     }
     if (method === "DELETE") {
@@ -326,7 +353,7 @@ export async function handleStorageRoutes(ctx: NasRouteContext): Promise<boolean
       if (typeof b.comments === "string") patch.comments = b.comments.trim();
       if (optStr(b, "compression")) patch.compression = optStr(b, "compression");
       if (b.quota !== undefined) patch.quota = b.quota === null ? 0 : Number(b.quota);
-      json(res, 200, await nas.call("pool.dataset.update", [id, patch]));
+      json(res, 200, datasetRow(await nas.call<Record<string, unknown> | null>("pool.dataset.update", [id, patch])));
       return true;
     }
   }

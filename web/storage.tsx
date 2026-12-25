@@ -260,6 +260,7 @@ function CreatePool({
   const [layout, setLayout] = useState("MIRROR");
   const [picked, setPicked] = useState<string[]>([]);
   const [erase, setErase] = useState<string[]>([]);
+  const [spareName, setSpareName] = useState("");
   const [scanning, setScanning] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
 
@@ -269,12 +270,19 @@ function CreatePool({
   const chosen = picked.filter((n) => free.some((d) => d.name === n));
   const dirty = free.filter((d) => chosen.includes(d.name) && d.previous);
   const agreed = dirty.every((d) => erase.includes(d.name));
+  // A spare waits beside the pool and takes over when a member fails. Only a
+  // blank drive is offered, so there is no second "may be erased" to tick, and
+  // none for a stripe, which has nothing a spare could stand in for.
+  const spareChoices = layout === "STRIPE" ? [] : free.filter((d) => !chosen.includes(d.name) && !d.previous);
+  const spare = spareChoices.some((d) => d.name === spareName) ? spareName : "";
+  const erased = chosen.length + (spare ? 1 : 0);
 
   const { busy, error, submit } = useSubmit(async () => {
     const { jobId } = await post<{ jobId: number }>("/api/pools", {
       name,
       layout,
       disks: chosen,
+      spares: spare ? [spare] : [],
       overwrite: erase.filter((n) => chosen.includes(n)),
       confirm: typed,
     });
@@ -317,7 +325,7 @@ function CreatePool({
             disabled={busy || !name || !enough || !agreed || typed !== name}
             onClick={() => void submit(undefined as void)}
           >
-            {busy ? "Starting…" : `Erase ${chosen.length} disk${chosen.length === 1 ? "" : "s"} and create`}
+            {busy ? "Starting…" : `Erase ${erased} disk${erased === 1 ? "" : "s"} and create`}
           </button>
         </>
       }
@@ -391,6 +399,22 @@ function CreatePool({
           )}
         </div>
       </Field>
+
+      {spareChoices.length > 0 && (
+        <Field
+          label="Hot spare (optional)"
+          hint="An extra disk that sits idle and takes over by itself when one of the pool's disks fails."
+        >
+          <Select value={spare} onChange={(e) => setSpareName(e.target.value)}>
+            <option value="">No spare</option>
+            {spareChoices.map((d) => (
+              <option key={d.name} value={d.name}>
+                {d.name} — {d.model ?? "Unknown model"} · {bytes(d.size)}
+              </option>
+            ))}
+          </Select>
+        </Field>
+      )}
 
       {!!name && enough && (
         <Field label={`Type ${name} again to confirm`} hint="Everything on the selected disks is erased.">
@@ -663,6 +687,7 @@ function CreateDataset({ pools, onClose, onSaved }: { pools: string[]; onClose: 
   const [comments, setComments] = useState("");
   const [encrypt, setEncrypt] = useState(false);
   const [passphrase, setPassphrase] = useState("");
+  const [encryptWith, setEncryptWith] = useState<"passphrase" | "key">("passphrase");
 
   const { busy, error, submit } = useSubmit(async () => {
     await post("/api/datasets", {
@@ -672,7 +697,8 @@ function CreateDataset({ pools, onClose, onSaved }: { pools: string[]; onClose: 
       quota: quotaGb ? Number(quotaGb) * 1024 ** 3 : undefined,
       comments: comments || undefined,
       encrypt,
-      passphrase: encrypt ? passphrase : undefined,
+      encryptWith: encrypt ? encryptWith : undefined,
+      passphrase: encrypt && encryptWith === "passphrase" ? passphrase : undefined,
     });
     onSaved();
   });
@@ -724,8 +750,23 @@ function CreateDataset({ pools, onClose, onSaved }: { pools: string[]; onClose: 
       </Field>
 
       <div style={{ display: "grid", gap: 8, margin: "6px 0 10px" }}>
-        <Toggle checked={encrypt} onChange={setEncrypt} label="Encrypt with a passphrase, so it can be locked" />
+        <Toggle checked={encrypt} onChange={setEncrypt} label="Encrypt it" />
         {encrypt && (
+          <Field
+            label="Opened with"
+            hint={
+              encryptWith === "key"
+                ? "The NAS makes a key and keeps it, so the folder opens by itself at every start. Export the key under Backups & checks and keep it somewhere else: without it the data cannot be read on another machine."
+                : "The folder can be locked, and stays locked after a restart until the passphrase is typed."
+            }
+          >
+            <Select value={encryptWith} onChange={(e) => setEncryptWith(e.target.value as "passphrase" | "key")}>
+              <option value="passphrase">A passphrase you choose</option>
+              <option value="key">A key kept by the NAS</option>
+            </Select>
+          </Field>
+        )}
+        {encrypt && encryptWith === "passphrase" && (
           <Field
             label="Passphrase"
             hint="At least 8 characters. Without it the folder's contents cannot be read by anyone, including you."

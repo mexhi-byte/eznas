@@ -1,4 +1,4 @@
-import { createServer, type Server } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer, type WebSocket } from "ws";
 
@@ -106,6 +106,11 @@ const disks = [
   },
 ];
 
+/** The partition type ZFS gives the one partition it makes on a pool member. */
+const ZFS_PARTITION = "6a898cc3-1dd2-11b2-99a6-080020736631";
+/** And the type of an ordinary data partition, as a drive from a Windows machine has. */
+const BASIC_DATA_PARTITION = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
+
 const leaf = (d: (typeof disks)[number], extra: Record<string, unknown> = {}) => ({
   type: "DISK",
   disk: d.name,
@@ -178,6 +183,12 @@ const prop = (parsed: unknown, value?: string) => ({
   value: value ?? String(parsed),
   rawvalue: String(parsed),
 });
+/** A property nobody set, as the NAS sends it: the object is there and its value is null. */
+const unset = (rawvalue: string, parsed: unknown = null) => ({ parsed, value: null, rawvalue });
+// The properties a real 25.04 answers with, as far as the console reads them.
+// There is no `referenced` among them, whatever was asked for: what a dataset
+// itself holds arrives as `usedbydataset`. And a dataset that is not encrypted
+// still has a `key_format`, with nothing in it.
 const dataset = (name: string, used: number, avail: number, extra: Record<string, unknown> = {}) => ({
   id: name,
   name,
@@ -187,10 +198,11 @@ const dataset = (name: string, used: number, avail: number, extra: Record<string
   mountpoint: `/mnt/${name}`,
   used: prop(used),
   available: prop(avail),
-  referenced: prop(used),
-  quota: prop(0),
+  usedbydataset: prop(used),
+  quota: unset("0"),
   compressratio: prop(1.12, "1.12x"),
-  encryption: prop("off"),
+  key_format: unset("none", "none"),
+  encryption_algorithm: unset("off", "off"),
   ...extra,
 });
 const datasets = [
@@ -202,8 +214,8 @@ const datasets = [
   dataset("tank/private", 120 * GiB, 12.6 * TiB, {
     encrypted: true,
     locked: true,
-    key_format: prop("PASSPHRASE"),
-    keyformat: prop("PASSPHRASE"),
+    key_format: prop("passphrase", "PASSPHRASE"),
+    encryption_algorithm: prop("aes-256-gcm", "AES-256-GCM"),
   }),
   dataset("fast", 0.42 * TiB, 0.58 * TiB),
   dataset("fast/apps", 0.4 * TiB, 0.58 * TiB),
@@ -710,6 +722,19 @@ const jobWith = (result: unknown) => {
 /** Pools taken out with `pool.export` and not destroyed: what `pool.import_find` then reports. */
 const exportedPools: Array<(typeof pools)[number]> = [];
 
+/** Tokens handed out by `auth.generate_token`: what the upload endpoint and a token sign-in accept. */
+const tokens = new Set<string>();
+
+/**
+ * The shells that are open, by the id each was given at its handshake.
+ *
+ * `cols` and `rows` are the size the shell really has, which is not always the
+ * last one asked for: see `core.resize_shell`.
+ */
+const shells = new Map<string, { cols: number; rows: number; hasTerminal: boolean; lost: number }>();
+/** How long after naming a session the shell has a terminal and says its first words. */
+const SHELL_STARTS_MS = 100;
+
 /** API keys the mock accepts: the one it starts with, and any made by `api_key.create`. */
 const apiKeys: Array<{ id: number; name: string; username: string; key: string; expires_at: null }> = [
   {
@@ -749,7 +774,11 @@ const handlers: Record<string, (p: Params) => unknown> = {
     apiKeys.splice(at, 1);
     return true;
   },
-  "auth.generate_token": () => "mock-shell-token",
+  "auth.generate_token": () => {
+    const token = `mock-token-${++nextId}`;
+    tokens.add(token);
+    return token;
+  },
   "core.subscribe": () => true,
   "core.get_methods": () => ({
     "pool.create": { job: true },
@@ -772,7 +801,15 @@ const handlers: Record<string, (p: Params) => unknown> = {
       },
     ];
   },
-  "core.resize_shell": () => true,
+  // As the real NAS: the session is named before its shell has a terminal, and
+  // a resize in that gap is answered "done" and changes nothing.
+  "core.resize_shell": (p) => {
+    const session = shells.get(String(arg<string>(p, 0)));
+    if (!session) return true;
+    if (!session.hasTerminal) session.lost++;
+    else Object.assign(session, { cols: Number(arg<number>(p, 1)), rows: Number(arg<number>(p, 2)) });
+    return true;
+  },
   "docker.config": () => ({ id: 1, pool: dockerPool, dataset: dockerPool ? `${dockerPool}/ix-apps` : null }),
   "docker.update": (p) => {
     dockerPool = String((arg<{ pool?: unknown }>(p, 0) ?? {}).pool ?? "") || null;
@@ -944,29 +981,37 @@ const handlers: Record<string, (p: Params) => unknown> = {
       })),
       p[0],
     ),
-  "disk.details": () => ({
-    used: disks
-      .filter((d) => d.pool)
-      .map((d) => ({
-        ...d,
-        imported_zpool: d.pool,
-        exported_zpool: null,
-        partitions: [{ name: `${d.name}1`, size: d.size - 2 * GiB, partition_type: "zfs" }],
-        sectorsize: 4096,
-        duplicate_serial: [],
-      })),
-    unused: disks
-      .filter((d) => !d.pool)
-      .map((d) => ({
-        ...d,
-        identifier: `{serial}${(d as { serial?: string }).serial ?? d.name}`,
-        imported_zpool: null,
-        exported_zpool: null,
-        partitions: [],
-        sectorsize: 4096,
-        duplicate_serial: [],
-      })),
-  }),
+  // As the real NAS: `partitions` is always there and always empty unless the
+  // caller asks for it to be filled in. A console that forgets to ask sees
+  // every spare drive as blank.
+  "disk.details": (p) => {
+    const joined = (arg<{ join_partitions?: boolean }>(p, 0) ?? {}).join_partitions === true;
+    const row = (d: (typeof disks)[number], partitions: unknown[]) => ({
+      ...d,
+      devname: d.name,
+      identifier: `{serial}${d.serial}`,
+      imported_zpool: d.pool,
+      exported_zpool: null,
+      partitions: joined ? partitions : [],
+      sectorsize: 4096,
+      duplicate_serial: [],
+    });
+    const part = (d: (typeof disks)[number], size: number, type: string) => ({
+      name: `${d.name}1`,
+      id: `${d.name}1`,
+      path: `/dev/${d.name}1`,
+      disk: d.name,
+      partition_number: 1,
+      partition_type: type,
+      size,
+    });
+    return {
+      used: disks.filter((d) => d.pool).map((d) => row(d, [part(d, d.size - 2 * GiB, ZFS_PARTITION)])),
+      // The spare drive came out of another machine and still carries what was
+      // on it, which is the case the "not empty" warning exists for.
+      unused: disks.filter((d) => !d.pool).map((d) => row(d, [part(d, d.size - 2 * GiB, BASIC_DATA_PARTITION)])),
+    };
+  },
   "disk.temperatures": () => Object.fromEntries(disks.map((d) => [d.name, d.temp])),
   "disk.retaste": () => true,
   "disk.wipe": () => job(),
@@ -1315,13 +1360,23 @@ function api(ws: WebSocket): void {
         return reply(authed);
       }
       if (method === "auth.login_with_token") {
-        authed = typeof params[0] === "string" && params[0].length > 0;
+        authed = tokens.has(String(params[0]));
         return reply(authed);
       }
       // An app's log stream, as the real NAS serves it: one event per line.
       if (authed && method === "core.subscribe" && String(params[0]).startsWith("app.container_log_follow:")) {
         let n = 0;
         const collection = String(params[0]);
+        // The stream is of one container of one app, both named; there is no
+        // following "an app" or a container that is not this app's.
+        const asked = JSON.parse(collection.slice(collection.indexOf(":") + 1)) as {
+          app_name?: string;
+          container_id?: string;
+        };
+        const running = apps.find((a) => a.name === asked.app_name)?.active_workloads.container_details ?? [];
+        if (!running.some((c) => c.id === asked.container_id)) {
+          return fail(`[ENOENT] ${asked.app_name ?? "?"} has no container ${asked.container_id ?? "?"}`);
+        }
         const lines = setInterval(() => {
           if (ws.readyState !== ws.OPEN) return clearInterval(lines);
           n++;
@@ -1367,9 +1422,15 @@ function api(ws: WebSocket): void {
   });
 }
 
-/** A pretend shell: a prompt, echo, and for the app console a stream of log lines. */
+/** A pretend shell: a prompt and an echo, on the NAS or inside an app's container. */
 function shell(ws: WebSocket): void {
   let ready = false;
+  let starting: ReturnType<typeof setTimeout> | null = null;
+  const sessionId = `mock-session-${++nextId}`;
+  ws.on("close", () => {
+    if (starting) clearTimeout(starting);
+    shells.delete(sessionId);
+  });
   // The script the console is spelling out, a base64 line at a time.
   let spelled = "";
   ws.on("message", (raw) => {
@@ -1406,12 +1467,20 @@ function shell(ws: WebSocket): void {
       } catch {
         /* a keystroke before the handshake; ignore */
       }
-      ws.send(JSON.stringify({ msg: "connected", id: "mock-session" }));
-      if (inApp) {
-        ws.send("root@container:/# ");
-      } else {
-        ws.send("\r\nThis is the EzNAS mock. Nothing you type here runs anywhere.\r\ndemo-nas$ ");
-      }
+      // The size in the handshake is not what the shell starts at: a real
+      // 25.04 reports 0×0 until a resize that arrives after it has a terminal.
+      const session = { cols: 0, rows: 0, hasTerminal: false, lost: 0 };
+      shells.set(sessionId, session);
+      ws.send(JSON.stringify({ msg: "connected", id: sessionId }));
+      starting = setTimeout(() => {
+        if (ws.readyState !== ws.OPEN) return;
+        session.hasTerminal = true;
+        ws.send(
+          inApp
+            ? "root@container:/# "
+            : "\r\nThis is the EzNAS mock. Nothing you type here runs anywhere.\r\ndemo-nas$ ",
+        );
+      }, SHELL_STARTS_MS);
       return;
     }
     if (text.startsWith('{"resize"')) return;
@@ -1425,12 +1494,46 @@ export interface RunningMock {
   port: number;
   /** What to give the console as the server address. */
   url: string;
+  /** The shells open now, each with the size it really has and how many resizes it lost by being asked too early. */
+  shells(): Array<{ id: string; cols: number; rows: number; lost: number }>;
   close(): Promise<void>;
+}
+
+/**
+ * The upload endpoint, as far as its door goes.
+ *
+ * A real 25.04 reads two kinds of credential here and tells them apart by the
+ * word in front: `Token` is one from `auth.generate_token`, `Bearer` is an API
+ * key. A token sent as Bearer is looked up as a key and refused in those words,
+ * which is how every upload from this console once ended. The file itself is
+ * read to the end and kept nowhere.
+ */
+function upload(req: IncomingMessage, res: ServerResponse): void {
+  const [scheme = "", credential = ""] = String(req.headers.authorization ?? "").split(" ");
+  let refusal: [number, string] | null = null;
+  if (scheme === "Bearer") {
+    if (!apiKeys.some((k) => k.key === credential)) refusal = [401, "Invalid API key"];
+  } else if (scheme === "Token") {
+    if (!tokens.has(credential)) refusal = [403, "Invalid token"];
+  } else {
+    refusal = [401, "Not authenticated"];
+  }
+  req.resume();
+  req.on("end", () => {
+    if (refusal) {
+      res.writeHead(refusal[0], { "content-type": "text/plain" });
+      res.end(refusal[1]);
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ job_id: job() }));
+  });
 }
 
 /** Start answering on a port; 0 picks a free one. */
 export function startMock(port: number): Promise<RunningMock> {
-  const http = createServer((_req, res) => {
+  const http = createServer((req, res) => {
+    if (req.method === "POST" && req.url === "/_upload") return upload(req, res);
     res.writeHead(200, { "content-type": "text/plain" });
     res.end(`EzNAS mock TrueNAS. Point the console at ws://host:port with API key ${API_KEY}\n`);
   });
@@ -1447,6 +1550,7 @@ export function startMock(port: number): Promise<RunningMock> {
         server: http,
         port: actual,
         url: `ws://127.0.0.1:${actual}/api/current`,
+        shells: () => [...shells].map(([id, s]) => ({ id, cols: s.cols, rows: s.rows, lost: s.lost })),
         close: () => new Promise((done) => http.close(() => done())),
       });
     });

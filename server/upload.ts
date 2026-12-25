@@ -107,8 +107,20 @@ export async function uploadTo(
   // cost neither a token nor a connection.
   const { prologue, epilogue, contentLength, contentType } = uploadForm(boundary, target, filename, size);
 
-  const token = await nas.call<string>("auth.generate_token", [300, {}, false]);
-  const socket = await connectPinned(conn);
+  // The token and the connection are asked for together: neither needs the
+  // other, and one after the other they were most of what a small file cost.
+  const connecting = connectPinned(conn);
+  const [token, socket] = await Promise.all([
+    nas.call<string>("auth.generate_token", [300, {}, false]),
+    connecting,
+  ]).catch((e: unknown) => {
+    // Whichever failed, a connection that did open is not left open for it.
+    connecting.then(
+      (s) => s.destroy(),
+      () => undefined,
+    );
+    throw e;
+  });
   const base = httpBase(conn);
 
   return await new Promise<void>((resolvePromise, rejectPromise) => {

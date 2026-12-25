@@ -37,6 +37,7 @@ describe("building a pool", () => {
     expect(checkPoolCreate({ name: "tank2", disks: ["sdg"], confirm: "tank2" }, unused)).toEqual({
       name: "tank2",
       disks: ["sdg"],
+      spares: [],
     });
   });
 
@@ -250,8 +251,9 @@ describe("routes", () => {
     for (const d of drives) {
       expect(d).toHaveProperty("serial");
       expect(d).toHaveProperty("model");
-      expect(d).toHaveProperty("previous", null);
     }
+    // The stand-in's one spare came out of another machine, as spares do.
+    expect(drives[0].previous).toMatch(/1 partition from an earlier use/);
   });
 
   it("will not build a pool without the name typed back", async () => {
@@ -265,6 +267,7 @@ describe("routes", () => {
       layout: "STRIPE",
       disks,
       confirm: "new",
+      overwrite: disks,
     });
     await ok.run;
     expect(ok.out.body).toHaveProperty("jobId");

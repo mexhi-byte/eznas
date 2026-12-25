@@ -105,6 +105,39 @@ async function checkinState(
   }
 }
 
+/** One interface, as the page shows it; saving one answers with the same row. */
+function interfaceRow(i: Record<string, unknown>) {
+  const state = (i.state ?? {}) as Record<string, unknown>;
+  return {
+    id: i.id,
+    name: i.name,
+    type: i.type,
+    description: i.description,
+    dhcp: i.ipv4_dhcp,
+    autoconf: i.ipv6_auto,
+    mtu: i.mtu,
+    aliases: ((i.aliases ?? []) as Array<Record<string, unknown>>).map((a) => ({
+      address: a.address,
+      netmask: a.netmask,
+      type: a.type,
+    })),
+    linkState: state.link_state,
+    activeMediaSubtype: state.active_media_subtype,
+    mac: state.link_address,
+  };
+}
+
+/** The settings that belong to the NAS and not to one interface. */
+const globalRow = (global: Record<string, unknown>) => ({
+  hostname: global.hostname,
+  domain: global.domain,
+  ipv4gateway: global.ipv4gateway,
+  ipv6gateway: global.ipv6gateway,
+  nameserver1: global.nameserver1,
+  nameserver2: global.nameserver2,
+  nameserver3: global.nameserver3,
+});
+
 export async function handleNetworkRoutes(ctx: NasRouteContext): Promise<boolean> {
   const { path, method, req, res, nas } = ctx;
   const connection = store.get(ctx.url.searchParams.get("c"));
@@ -117,7 +150,9 @@ export async function handleNetworkRoutes(ctx: NasRouteContext): Promise<boolean
 
   /* --- network --- */
 
-  if (path === "/api/network") {
+  // GET and nothing else. Without the method this answered a PUT with the
+  // current settings, and a write sent to the wrong address looked saved.
+  if (path === "/api/network" && method === "GET") {
     const [ifaces, global, pending] = await Promise.all([
       nas.call<Array<Record<string, unknown>>>("interface.query"),
       nas.call<Record<string, unknown>>("network.configuration.config"),
@@ -137,35 +172,8 @@ export async function handleNetworkRoutes(ctx: NasRouteContext): Promise<boolean
       checkin: await checkinState(ctx),
       nasHost,
       reachedVia: via ? String(via.id) : null,
-      global: {
-        hostname: global.hostname,
-        domain: global.domain,
-        ipv4gateway: global.ipv4gateway,
-        ipv6gateway: global.ipv6gateway,
-        nameserver1: global.nameserver1,
-        nameserver2: global.nameserver2,
-        nameserver3: global.nameserver3,
-      },
-      interfaces: ifaces.map((i) => {
-        const state = (i.state ?? {}) as Record<string, unknown>;
-        return {
-          id: i.id,
-          name: i.name,
-          type: i.type,
-          description: i.description,
-          dhcp: i.ipv4_dhcp,
-          autoconf: i.ipv6_auto,
-          mtu: i.mtu,
-          aliases: ((i.aliases ?? []) as Array<Record<string, unknown>>).map((a) => ({
-            address: a.address,
-            netmask: a.netmask,
-            type: a.type,
-          })),
-          linkState: state.link_state,
-          activeMediaSubtype: state.active_media_subtype,
-          mac: state.link_address,
-        };
-      }),
+      global: globalRow(global),
+      interfaces: ifaces.map(interfaceRow),
     });
     return true;
   }
@@ -214,7 +222,11 @@ export async function handleNetworkRoutes(ctx: NasRouteContext): Promise<boolean
       json(res, 200, { ok: true, unchanged: true });
       return true;
     }
-    json(res, 200, await nas.call("interface.update", [id, patch]));
+    json(
+      res,
+      200,
+      interfaceRow((await nas.call<Record<string, unknown> | null>("interface.update", [id, patch])) ?? {}),
+    );
     return true;
   }
 
@@ -224,7 +236,11 @@ export async function handleNetworkRoutes(ctx: NasRouteContext): Promise<boolean
     for (const k of ["hostname", "domain", "ipv4gateway", "ipv6gateway", "nameserver1", "nameserver2", "nameserver3"]) {
       if (b[k] !== undefined) patch[k] = String(b[k] ?? "");
     }
-    json(res, 200, await nas.call("network.configuration.update", [patch]));
+    json(
+      res,
+      200,
+      globalRow((await nas.call<Record<string, unknown> | null>("network.configuration.update", [patch])) ?? {}),
+    );
     return true;
   }
 
@@ -232,6 +248,13 @@ export async function handleNetworkRoutes(ctx: NasRouteContext): Promise<boolean
     const b = await bodyOf(req);
     const timeout = Math.min(600, Math.max(30, Number(b.timeout ?? 60) || 60));
     const key = connection?.id ?? "";
+    // Applying nothing still opened the window: sixty seconds of countdown
+    // and a "keep these settings?" about settings nobody had changed. Only a
+    // plain "no" from the NAS refuses; an answer that cannot be had does not.
+    const pending = await nas.call<boolean>("interface.has_pending_changes").catch(() => null);
+    if (pending === false) {
+      throw new Error("There is nothing to apply: no network change is waiting. Change an interface first.");
+    }
     // checkin_timeout is the safety net: if nobody confirms within it, the NAS
     // rolls the change back on its own. The deadline is noted before the call,
     // because if the address the console uses is among the changes, the call

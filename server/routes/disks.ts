@@ -1,5 +1,7 @@
 import type { TrueNas } from "../truenas.js";
+import * as store from "../store.js";
 import { bodyOf, confirmed, json, str } from "../http.js";
+import { lastSeenMember, type MemberFacts } from "../monitors.js";
 import {
   diskVerdict,
   driveKindOf,
@@ -135,7 +137,11 @@ export async function handleDiskRoutes(ctx: NasRouteContext): Promise<boolean> {
       ]);
       const pool = pools[0];
       if (!pool) throw new Error(`There is no pool called "${poolName}".`);
-      return { pool, members: poolMembers(pool, disks), unused: details.unused ?? [] };
+      // What the watcher wrote down about each member while it could still
+      // be read, for the one that no longer can.
+      const conn = store.get(ctx.url.searchParams.get("c"));
+      const remembered = (guid: string) => (conn ? lastSeenMember(conn.id, poolName, guid) : null);
+      return { pool, members: poolMembers(pool, disks, remembered), unused: details.unused ?? [] };
     };
     const spareOf = (d: SpareRow) => ({
       name: d.name,
@@ -280,9 +286,15 @@ export interface PoolMember {
   model: string | null;
   serial: string | null;
   size: number | null;
+  /**
+   * The drive the console last saw behind this member, when the NAS can no
+   * longer say. Remembered, not read: kept apart from the fields above so it
+   * is never shown as though the drive had just answered.
+   */
+  lastSeen: MemberFacts | null;
   /** Whether ZFS's status means the member should be replaced. */
   needsAttention: boolean;
-  /** What the operator types to confirm acting on it: serial, else device, else guid. */
+  /** What the operator types to confirm acting on it: serial, else the one remembered, else device, else guid. */
   confirmWith: string;
 }
 
@@ -292,7 +304,11 @@ export interface PoolMember {
  * Pure, so the rule about which members count as failed — and what has to be
  * typed to act on one — is tested without a NAS.
  */
-export function poolMembers(pool: PoolRow, disks: Array<Record<string, unknown>>): PoolMember[] {
+export function poolMembers(
+  pool: PoolRow,
+  disks: Array<Record<string, unknown>>,
+  remembered: (guid: string) => MemberFacts | null = () => null,
+): PoolMember[] {
   const byName = new Map(disks.map((d) => [String(d.name), d]));
   const out: PoolMember[] = [];
   for (const [role, vdevs] of Object.entries((pool.topology ?? {}) as Record<string, VdevLeaf[]>)) {
@@ -305,6 +321,9 @@ export function poolMembers(pool: PoolRow, disks: Array<Record<string, unknown>>
           const guid = String(node.guid ?? node.name ?? "");
           if (guid) {
             const serial = typeof d?.serial === "string" && d.serial ? d.serial : null;
+            // Only for a member the NAS cannot read. One it can is described
+            // by what it says now, even if that differs from last time.
+            const lastSeen = d ? null : remembered(guid);
             out.push({
               guid,
               device,
@@ -314,8 +333,11 @@ export function poolMembers(pool: PoolRow, disks: Array<Record<string, unknown>>
               model: typeof d?.model === "string" ? d.model : null,
               serial,
               size: typeof d?.size === "number" ? d.size : null,
+              lastSeen,
               needsAttention: memberNeedsAttention(node.status, role),
-              confirmWith: serial ?? device ?? guid,
+              // The remembered serial is still the one printed on the drive
+              // to be pulled, and a better thing to have typed than a guid.
+              confirmWith: serial ?? (lastSeen?.serial || null) ?? device ?? guid,
             });
           }
         }

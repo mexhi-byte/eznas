@@ -601,8 +601,9 @@ function ScheduleList() {
     setBusy(t.id);
     setFailed(null);
     try {
-      await post(`/api/snapshot-tasks/${t.id}/run`);
-      setNote(`Ran the schedule for ${t.dataset}.`);
+      const r = await post<{ message?: string }>(`/api/snapshot-tasks/${t.id}/run`);
+      // A schedule that skips when nothing changed says so, not "ran".
+      setNote(r?.message ?? `Ran the schedule for ${t.dataset}.`);
     } catch (e) {
       setFailed(e instanceof Error ? e.message : String(e));
     } finally {

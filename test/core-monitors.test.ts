@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const dir = mkdtempSync(join(tmpdir(), "eznas-watch2-"));
 process.env.SETTINGS_FILE = join(dir, "settings.json");
 process.env.EVENTS_FILE = join(dir, "events.json");
+process.env.DATA_DIR = dir;
 
 interface FakeNas {
   connected: boolean;
@@ -200,6 +201,10 @@ describe("the only NAS going down, checked every minute", () => {
   });
 
   it("falls back to the NAS's mail settings when its own server refuses", async () => {
+    // The case before this one left the NAS down, and mailed about it. Its
+    // answering again is mailed too, and is not what is being counted here.
+    await watcher.runNow();
+    nases.a.mail.length = 0;
     settings.setSmtp({ ...noMail, enabled: true, host: "smtp.example.com", from: "nas@example.com" }, null);
     ownMailFails = true;
     nases.a.pools = [{ name: "tank", status: "DEGRADED", healthy: false, size: 100, allocated: 10 }];

@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import * as store from "./store.js";
 import * as settings from "./settings.js";
 import type { TrueNas } from "./truenas.js";
@@ -6,6 +8,7 @@ import * as selfUpdate from "./self-update.js";
 import * as smtp from "./smtp.js";
 import { VERSION } from "./version.js";
 import { recordUsage } from "./forecast.js";
+import { dataDir, writeState } from "./paths.js";
 
 /**
  * What the console watches, on its own behalf.
@@ -42,6 +45,7 @@ interface PoolRow {
   topology?: Record<string, VdevNode[]>;
 }
 interface VdevNode {
+  guid?: string;
   disk?: string | null;
   device?: string | null;
   status?: string;
@@ -101,6 +105,141 @@ function appChangeExpected(connId: string, app: string, now = Date.now()): { sta
   if (now <= expected.until) return { stays: expected.stays };
   expectedAppChange.delete(key);
   return null;
+}
+
+/**
+ * How long a restart or shutdown asked for from this console is taken to
+ * explain the NAS not answering. A restart is back well inside it; one that
+ * is not is worth saying something about.
+ */
+const OUTAGE_EXPECTED_FOR = 5 * 60 * 1000;
+const expectedOutage = new Map<string, { until: number; stays: boolean }>();
+/** When each server was first found not answering, for saying how long it lasted. */
+const downSince = new Map<string, number>();
+
+/**
+ * Somebody is about to restart or shut down this NAS from the console. "It
+ * is not answering" is then not news to them: they asked for it.
+ *
+ * `stays` is for a shutdown: the NAS is meant to remain off, so it is not
+ * reported however long that lasts. A restart is expected back, and one that
+ * is still not answering when the five minutes are over is reported then.
+ */
+export function expectOutage(connId: string, now = Date.now(), stays = false): void {
+  expectedOutage.set(connId, { until: now + OUTAGE_EXPECTED_FOR, stays });
+}
+
+function outageExpected(connId: string, now = Date.now()): boolean {
+  const expected = expectedOutage.get(connId);
+  if (expected === undefined) return false;
+  if (expected.stays || now <= expected.until) return true;
+  expectedOutage.delete(connId);
+  return false;
+}
+
+/* ------------------------------------------ the drive behind each member */
+
+/**
+ * What a pool member was, the last time it could be read.
+ *
+ * A member that fails or is pulled stays in the pool under its guid, but the
+ * NAS no longer says which drive that was: no device, no model, no serial.
+ * That is the one moment somebody needs them — standing at the chassis,
+ * deciding which drive to take out. The checks see every member while it is
+ * healthy, so the answer is written down then, and kept for as long as the
+ * member is part of the pool.
+ */
+export interface MemberFacts {
+  device: string;
+  model: string;
+  serial: string;
+  size: number;
+  /** When the member was last seen with this drive behind it. */
+  at: number;
+}
+
+// Beside the other state, and moved with it by DATA_DIR. No variable of its
+// own: it is rebuilt by the next check, so nobody needs to place it.
+const MEMBERS_FILE = join(dataDir(), "members.json");
+let members: Record<string, MemberFacts> | null = null;
+const memberKey = (connId: string, pool: string, guid: string): string => `${connId}/${pool}/${guid}`;
+
+function knownMembers(): Record<string, MemberFacts> {
+  if (members) return members;
+  members = {};
+  if (existsSync(MEMBERS_FILE)) {
+    try {
+      const raw = JSON.parse(readFileSync(MEMBERS_FILE, "utf8")) as unknown;
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) members = raw as Record<string, MemberFacts>;
+    } catch {
+      // Unreadable: started again. Every member that can still be read is
+      // written down afresh by the next check.
+    }
+  }
+  return members;
+}
+
+/** The drive last seen behind a pool member, or null when it never was. */
+export function lastSeenMember(connId: string, pool: string, guid: string): MemberFacts | null {
+  return knownMembers()[memberKey(connId, pool, guid)] ?? null;
+}
+
+/** Often enough for "last seen" to be about right; not a write every minute. */
+const MEMBER_REFRESH = 60 * 60 * 1000;
+
+async function rememberMembers(conn: store.Connection, nas: TrueNas, pools: PoolRow[]): Promise<void> {
+  // The disk check has just read every drive. Asked again only when that
+  // check is switched off and so has nothing to lend.
+  let disks = settings.get().notify.watchDisks ? [...(lastDisks.get(conn.id)?.values() ?? [])] : [];
+  if (!disks.length) {
+    const details = await nas.call<{ used?: Array<Record<string, unknown>>; unused?: Array<Record<string, unknown>> }>(
+      "disk.details",
+      [],
+      8000,
+    );
+    disks = [...(details.used ?? []), ...(details.unused ?? [])].map(shape);
+  }
+  const byName = new Map(disks.map((d) => [d.name, d]));
+
+  const known = knownMembers();
+  const now = Date.now();
+  let changed = false;
+  for (const p of pools) {
+    const inPool = new Set<string>();
+    const walk = (node: VdevNode): void => {
+      const kids = node.children ?? [];
+      if (!kids.length && node.guid) {
+        const key = memberKey(conn.id, p.name, node.guid);
+        inPool.add(key);
+        // No drive behind it now: what was written down is all there is.
+        const d = node.disk ? byName.get(node.disk) : undefined;
+        if (d) {
+          const was = known[key];
+          const same =
+            was && was.device === d.name && was.model === d.model && was.serial === d.serial && was.size === d.size;
+          if (!same || now - was.at > MEMBER_REFRESH) {
+            known[key] = { device: d.name, model: d.model, serial: d.serial, size: d.size, at: now };
+            changed = true;
+          }
+        }
+      }
+      for (const c of kids) walk(c);
+    };
+    for (const vdevs of Object.values(p.topology ?? {})) for (const vdev of vdevs ?? []) walk(vdev);
+
+    // A member that has been replaced is gone from the pool, and so from
+    // here. Only for a pool that answered: one that is not listed — still
+    // importing after a restart, say — keeps what is known about it, because
+    // that is exactly when a drive turns out to be missing.
+    const prefix = memberKey(conn.id, p.name, "");
+    for (const key of Object.keys(known)) {
+      if (key.startsWith(prefix) && !inPool.has(key)) {
+        delete known[key];
+        changed = true;
+      }
+    }
+  }
+  if (changed) writeState(MEMBERS_FILE, JSON.stringify(known, null, 2));
 }
 
 /** The client for a connection, or null when its stored key cannot be read. */
@@ -273,8 +412,24 @@ async function retryPending(now = Date.now()): Promise<void> {
       continue;
     }
     if (now < owed.nextAt) continue;
+    // An outage notice for a NAS that is answering again is left for the
+    // check below, which marks it as over and sends it saying so. Sent from
+    // here it would say the NAS is down, a moment before the all-clear.
+    const about = store.all().find((c) => c.id === owed.conn);
+    if (about && notice.key === `nas:unreachable:${about.id}` && isConnected(about)) continue;
     await attemptDelivery(notice, now);
   }
+}
+
+/** The channels a notice of this level goes to, as they are set now. */
+function channelsFor(level: settings.NoticeLevel, everyChannel = false): { hooks: string[]; email: boolean } {
+  const cfg = settings.get().notify;
+  return {
+    hooks: (cfg.webhooks ?? [])
+      .filter((h) => h.enabled && (everyChannel || rank[level] >= rank[h.level]))
+      .map((h) => h.id),
+    email: cfg.email && settings.mailRecipients().length > 0 && (everyChannel || rank[level] >= rank[cfg.emailLevel]),
+  };
 }
 
 async function raise(
@@ -290,17 +445,14 @@ async function raise(
   },
   /** Send to every channel that is switched on, whatever level it asks for. The weekly summary was asked for by name. */
   everyChannel = false,
+  /** Exactly these channels, whatever the level would have chosen. For the all-clear, which follows its outage. */
+  to?: { hooks: string[]; email: boolean },
 ): Promise<void> {
   if (settings.hasActive(n.key)) return;
   const notice = settings.addEvent({ ...n, server: n.server ?? conn.name });
   console.log(`[watch] ${conn.name}: ${n.title}`);
 
-  const cfg = settings.get().notify;
-  const hooks = (cfg.webhooks ?? [])
-    .filter((h) => h.enabled && (everyChannel || rank[n.level] >= rank[h.level]))
-    .map((h) => h.id);
-  const email =
-    cfg.email && settings.mailRecipients().length > 0 && (everyChannel || rank[n.level] >= rank[cfg.emailLevel]);
+  const { hooks, email } = to ?? channelsFor(n.level, everyChannel);
   if (!hooks.length && !email) return;
 
   // Written down as owed before the first attempt, so a failure — or the
@@ -326,6 +478,56 @@ async function clear(key: string): Promise<void> {
       console.error("[watch] delivering a late notice:", e instanceof Error ? e.message : e);
     }
   }
+}
+
+/** "12 minutes", "about 3 hours": as exact as anybody reading it needs. */
+function lasted(ms: number): string {
+  const minutes = Math.max(1, Math.round(ms / 60_000));
+  if (minutes < 120) return `${minutes} minute${minutes === 1 ? "" : "s"}`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 48) return `about ${hours} hours`;
+  return `about ${Math.round(hours / 24)} days`;
+}
+
+/**
+ * The all-clear: a NAS that was reported as not answering is answering again.
+ *
+ * An outage notice used to be the last word on the subject. Whoever got it
+ * had to open the console to learn whether the NAS was still down, and a mail
+ * saying it was sat in the inbox looking current for good.
+ *
+ * It goes where the outage notice went — to a channel that only takes
+ * problems too, since that channel was told of this one — and not where the
+ * outage notice has still not arrived. That copy is about to be delivered
+ * late, saying in so many words that it is over; a second message to say so
+ * again would be one too many.
+ */
+async function answeringAgain(
+  conn: store.Connection,
+  since: number,
+  stillOwed: settings.PendingDelivery | undefined,
+): Promise<void> {
+  const told = channelsFor("bad");
+  const to = {
+    hooks: told.hooks.filter((id) => !stillOwed?.hooks.includes(id)),
+    email: told.email && !stillOwed?.email,
+  };
+  // Nobody heard about it in time, so the late notice is the whole story.
+  if (stillOwed && !to.hooks.length && !to.email) return;
+  const now = Date.now();
+  await raise(
+    conn,
+    {
+      level: "info",
+      category: "reachability",
+      // Stamped, so the next outage has an all-clear of its own.
+      key: `nas:back:${conn.id}:${now}`,
+      title: `${conn.name} is answering again`,
+      detail: `It was unreachable for ${lasted(now - since)}.`,
+    },
+    false,
+    to,
+  );
 }
 
 /* --------------------------------------------------------------- checks */
@@ -395,6 +597,12 @@ async function checkPools(conn: store.Connection, nas: TrueNas): Promise<void> {
     for (const p of pools) recordUsage(`${conn.id}:${p.name}`, p.allocated, p.size, Date.now());
   } catch (e) {
     console.error(`[forecast] could not record pool usage: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  // Which drive is behind each member, for the day one of them is not.
+  try {
+    await rememberMembers(conn, nas, pools);
+  } catch (e) {
+    console.error(`[watch] could not note the pool's drives: ${e instanceof Error ? e.message : String(e)}`);
   }
   snapshotFor(conn.id).pools = pools.map((p) => ({
     name: p.name,
@@ -896,7 +1104,10 @@ async function pollInner(): Promise<void> {
 
     if (!nas.connected) {
       snap.reachable = false;
-      if (cfg.reachability) {
+      if (!downSince.has(conn.id)) downSince.set(conn.id, Date.now());
+      // Restarted or shut down from this console a moment ago: the person
+      // who did it does not need telling.
+      if (cfg.reachability && !outageExpected(conn.id)) {
         await raise(conn, {
           level: "bad",
           category: "reachability",
@@ -912,7 +1123,20 @@ async function pollInner(): Promise<void> {
       // removal event for the whole chassis.
       continue;
     }
+    // Back. Worth saying only if its going was said — an outage that was
+    // expected, or never noticed by anybody, has no all-clear to give.
+    const announced = settings.hasActive(key);
+    const notice = announced
+      ? [...settings.allEvents(), ...settings.pendingEvents()].find((e) => e.key === key)
+      : undefined;
+    const since = Math.min(downSince.get(conn.id) ?? Infinity, notice?.at ?? Infinity);
+    // The restart that was asked for has happened, or its time is up: the
+    // next time this NAS stops answering is news again.
+    const expected = expectedOutage.get(conn.id);
+    if (expected && (downSince.has(conn.id) || Date.now() > expected.until)) expectedOutage.delete(conn.id);
+    downSince.delete(conn.id);
     await clear(key);
+    if (announced && Number.isFinite(since)) await answeringAgain(conn, since, notice?.pending);
     snap.reachable = true;
     snap.at = Date.now();
 
@@ -929,6 +1153,7 @@ async function pollInner(): Promise<void> {
 
   // A server that has been removed has nothing more to be summarised.
   for (const id of [...snapshots.keys()]) if (!store.all().some((c) => c.id === id)) snapshots.delete(id);
+  for (const id of [...downSince.keys()]) if (!store.all().some((c) => c.id === id)) downSince.delete(id);
 
   try {
     await checkDigest();

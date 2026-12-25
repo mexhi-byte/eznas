@@ -12,6 +12,8 @@ interface SmbShare {
   comment?: string;
   readOnly: boolean;
   timeMachine?: boolean;
+  /** The pool this folder is on, when that pool is not connected. */
+  missingPool?: string | null;
 }
 
 interface NfsShare {
@@ -21,6 +23,25 @@ interface NfsShare {
   comment?: string;
   networks?: string[];
   hosts?: string[];
+  missingPool?: string | null;
+}
+
+/**
+ * Why a share is off, when the reason is that its pool is not there: shown in
+ * place of a bare "off", which reads as somebody having switched it off.
+ */
+function ShareState({ share }: { share: { enabled: boolean; missingPool?: string | null } }) {
+  if (share.missingPool) {
+    return (
+      <span
+        className="pill warn"
+        title={`The pool ${share.missingPool} is not connected. Import it under Storage and this share works again.`}
+      >
+        its pool is not connected
+      </span>
+    );
+  }
+  return <Pill state={share.enabled ? "ONLINE" : "STOPPED"}>{share.enabled ? "on" : "off"}</Pill>;
 }
 
 interface Shares {
@@ -112,7 +133,7 @@ export function SharesPage() {
                       )}
                     </td>
                     <td>
-                      <Pill state={s.enabled ? "ONLINE" : "STOPPED"}>{s.enabled ? "on" : "off"}</Pill>
+                      <ShareState share={s} />
                     </td>
                     <td>
                       {admin && (
@@ -161,7 +182,7 @@ export function SharesPage() {
                           {allowed.length ? allowed.join(", ") : "everyone"}
                         </td>
                         <td>
-                          <Pill state={s.enabled ? "ONLINE" : "STOPPED"}>{s.enabled ? "on" : "off"}</Pill>
+                          <ShareState share={s} />
                         </td>
                         <td>
                           {admin && (

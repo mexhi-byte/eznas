@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const dir = mkdtempSync(join(tmpdir(), "eznas-watch-"));
 process.env.SETTINGS_FILE = join(dir, "settings.json");
 process.env.EVENTS_FILE = join(dir, "events.json");
+process.env.DATA_DIR = dir;
 
 interface FakeNas {
   connected: boolean;
@@ -228,8 +229,10 @@ describe("mail about a NAS that is not answering", () => {
 
   it("waits when there is no other, and is sent late once the NAS is back", async () => {
     // Answering first, so that "not answering" is news rather than something
-    // an earlier case already reported and cleared from view.
+    // an earlier case already reported and cleared from view. That earlier
+    // outage was mailed about, so its ending is too — and is not this case's.
     await watcher.runNow();
+    nases.a.mail.length = 0;
     nases.a.connected = false;
     await watcher.runNow();
     expect(nases.a.mail).toEqual([]);

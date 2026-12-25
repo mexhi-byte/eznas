@@ -3,15 +3,61 @@ import type { TrueNas } from "../truenas.js";
 import { bodyOf, confirmed, json, optStr, str, underMnt } from "../http.js";
 import { guardRecursive, levelToPerms, type AclEntry, type AclResult } from "../acl.js";
 import { nfsPayload } from "../nfs.js";
+import * as store from "../store.js";
 
 /**
  * Everything under /api/shares that creates or changes one.
  *
  * Lifted out of index.ts for the same reason the file routes were: the
  * if-chain there had grown past the point where anyone could see the shape of
- * it. The read route (`case "/api/shares"`) stays behind in the switch — it
- * reads SMB and NFS together and moving it means restructuring the switch.
+ * it. The list is here too, since this module is asked before the switch: a
+ * share made or changed answers with the same row the list shows.
  */
+
+/**
+ * The pool a shared folder is on, when that pool is not connected, else null.
+ *
+ * Disconnecting a pool without removing what points at it leaves its shares
+ * configured and switched off by the NAS. Listed like any other, such a share
+ * is one that somebody turned off for no reason anyone can see.
+ */
+function missingPoolOf(path: unknown, pools: Set<string> | null): string | null {
+  const pool = /^\/mnt\/([^/]+)/.exec(String(path ?? ""))?.[1];
+  return pools && pool && !pools.has(pool) ? pool : null;
+}
+
+const smbRow = (s: Record<string, unknown>, pools: Set<string> | null = null) => ({
+  id: s.id,
+  name: s.name,
+  path: s.path,
+  enabled: s.enabled,
+  comment: s.comment,
+  purpose: s.purpose,
+  timeMachine: s.purpose === "TIMEMACHINE_SHARE" || s.timemachine === true,
+  readOnly: s.ro === true,
+  missingPool: missingPoolOf(s.path, pools),
+});
+
+// id, because without it an export can be listed but not removed — and
+// sharing.nfs.delete takes an id, not a path.
+const nfsRow = (s: Record<string, unknown>, pools: Set<string> | null = null) => ({
+  id: s.id,
+  path: s.path,
+  enabled: s.enabled,
+  comment: s.comment,
+  networks: s.networks,
+  hosts: s.hosts,
+  missingPool: missingPoolOf(s.path, pools),
+});
+
+/**
+ * What a share was before it was made read-only here, by server and share.
+ *
+ * Read-only needs the share off its preset, and nothing on the NAS records
+ * which preset that was. Kept in memory only: after a restart of the console a
+ * share turned writable again simply stays without a preset, as it did before.
+ */
+const purposeBefore = new Map<string, string>();
 
 export interface ShareRouteContext {
   path: string;
@@ -24,9 +70,36 @@ export interface ShareRouteContext {
 
 /** True if this request was one of ours. */
 export async function handleShareRoutes(ctx: ShareRouteContext): Promise<boolean> {
-  const { path, method, req, res, nas } = ctx;
+  const { path, method, url, req, res, nas } = ctx;
 
   /* --- shares --- */
+
+  if (path === "/api/shares" && method === "GET") {
+    const [smb, nfs, sys, pools] = await Promise.all([
+      nas.call<Array<Record<string, unknown>>>("sharing.smb.query"),
+      nas.call<Array<Record<string, unknown>>>("sharing.nfs.query"),
+      nas.call<{ hostname?: string }>("system.info").catch(() => ({ hostname: "" })),
+      // Unknown is not the same as gone: if the pools cannot be listed, no
+      // share is said to be missing one.
+      nas.call<Array<{ name: string }>>("pool.query").catch(() => null),
+    ]);
+    // Where the NAS is, for the "connect to it like this" hints. The page's
+    // own hostname is the console's, which is a different machine as often
+    // as not.
+    let address = "";
+    try {
+      address = new URL(store.get(url.searchParams.get("c"))?.url ?? "").hostname;
+    } catch {
+      /* no usable address; the hostname alone will have to do */
+    }
+    const names = Array.isArray(pools) ? new Set(pools.map((p) => p.name)) : null;
+    json(res, 200, {
+      nas: { hostname: String(sys?.hostname ?? ""), address },
+      smb: smb.map((s) => smbRow(s, names)),
+      nfs: nfs.map((s) => nfsRow(s, names)),
+    });
+    return true;
+  }
 
   /**
    * One share, with the permissions that make it work.
@@ -40,6 +113,7 @@ export async function handleShareRoutes(ctx: ShareRouteContext): Promise<boolean
   const shareMatch = /^\/api\/shares\/smb\/(\d+)$/.exec(path);
   if (shareMatch) {
     const id = Number(shareMatch[1]);
+    const remembered = `${url.searchParams.get("c") ?? ""}:${id}`;
     if (method === "PUT") {
       const b = await bodyOf(req);
       const patch: Record<string, unknown> = {};
@@ -47,8 +121,9 @@ export async function handleShareRoutes(ctx: ShareRouteContext): Promise<boolean
       // An empty string is an answer too: it clears the comment.
       if (typeof b.comment === "string") patch.comment = b.comment.trim();
       if (b.enabled !== undefined) patch.enabled = b.enabled === true;
+      let existing: { purpose?: string; ro?: boolean } | undefined;
       if (b.readOnly !== undefined) {
-        const [existing] = await nas.call<Array<{ purpose?: string; ro?: boolean }>>("sharing.smb.query", [
+        [existing] = await nas.call<Array<{ purpose?: string; ro?: boolean }>>("sharing.smb.query", [
           [["id", "=", id]],
         ]);
         if (!existing) throw new Error("There is no such share.");
@@ -68,9 +143,18 @@ export async function handleShareRoutes(ctx: ShareRouteContext): Promise<boolean
           }
           patch.ro = wanted;
           if (wanted) patch.purpose = "NO_PRESET";
+          // Writable again: back onto the preset it was taken off for this,
+          // so switching read-only on and off leaves the share as it was.
+          else if (purpose === "NO_PRESET" && purposeBefore.has(remembered)) {
+            patch.purpose = purposeBefore.get(remembered);
+          }
         }
       }
-      json(res, 200, await nas.call("sharing.smb.update", [id, patch]));
+      const saved = await nas.call<Record<string, unknown> | null>("sharing.smb.update", [id, patch]);
+      // Noted only once the NAS has taken the change.
+      if (patch.ro === true && existing?.purpose === "DEFAULT_SHARE") purposeBefore.set(remembered, "DEFAULT_SHARE");
+      if (patch.ro === false) purposeBefore.delete(remembered);
+      json(res, 200, smbRow(saved ?? {}));
       return true;
     }
     if (method === "DELETE") {
@@ -79,6 +163,7 @@ export async function handleShareRoutes(ctx: ShareRouteContext): Promise<boolean
       if (!existing) throw new Error("There is no such share.");
       confirmed(b, existing.name);
       await nas.call("sharing.smb.delete", [id]);
+      purposeBefore.delete(remembered);
       json(res, 200, { ok: true });
       return true;
     }
@@ -214,7 +299,7 @@ export async function handleShareRoutes(ctx: ShareRouteContext): Promise<boolean
     }
 
     json(res, 200, {
-      share,
+      share: smbRow(share),
       startedService: started,
       permissionsJobId: permissions,
       // Said outright, so the page can say it: a share with no one named is
@@ -281,7 +366,7 @@ export async function handleShareRoutes(ctx: ShareRouteContext): Promise<boolean
       ]);
     }
 
-    json(res, 200, { share, startedService: started, permissionsJobId: permissions });
+    json(res, 200, { share: nfsRow(share), startedService: started, permissionsJobId: permissions });
     return true;
   }
 

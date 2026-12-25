@@ -1,5 +1,5 @@
-import type { ReactNode } from "react";
-import { level } from "./api";
+import { useState, type ReactNode } from "react";
+import { level, retryFailed, useLoadFailure } from "./api";
 
 /** What this thing is, in one line — on the sign-in page and under Settings. */
 export const TAGLINE =
@@ -144,10 +144,43 @@ export function Empty({ children }: { children: ReactNode }) {
   return <div className="empty">{children}</div>;
 }
 
+/**
+ * A sentence about something that went wrong.
+ *
+ * When the sentence is a resource that failed to load and the page has
+ * nothing else to show, it also says so and offers to ask again — otherwise a
+ * page whose NAS is off is one red line over an empty space, with no way on
+ * but reloading the tab. Pages do not opt in: the banner recognises the
+ * failure from what useResource wrote down.
+ */
 export function ErrorBanner({ children }: { children: ReactNode }) {
+  const failure = useLoadFailure(children);
+  const [trying, setTrying] = useState(false);
+  if (!failure) {
+    return (
+      <div className="error-banner" role="alert">
+        {children}
+      </div>
+    );
+  }
   return (
-    <div className="error-banner" role="alert">
-      {children}
+    <div className="error-banner with-action" role="alert">
+      <div>
+        <strong>{failure.offline ? "The NAS is not answering" : "This could not be loaded"}</strong>
+        <div>{children}</div>
+      </div>
+      <button
+        className="btn small"
+        disabled={trying}
+        onClick={() => {
+          setTrying(true);
+          // The console waits several seconds for a NAS that is down before
+          // it gives up, so the button says it is busy for that long.
+          void retryFailed().finally(() => setTrying(false));
+        }}
+      >
+        {trying ? "Trying…" : "Retry"}
+      </button>
     </div>
   );
 }

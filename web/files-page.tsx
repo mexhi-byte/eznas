@@ -8,6 +8,16 @@ import { clashingNames, nextFreeName } from "./upload-names";
 import { ShareFolder } from "./shares";
 
 /**
+ * Whether a query is worth walking a pool for: two characters, or one that is
+ * not a plain letter — a single 中 or £ is a whole word. The server holds the
+ * same rule; this only decides whether the offer is shown.
+ */
+const worthSearching = (q: string): boolean => {
+  const letters = [...q];
+  return letters.length >= 2 || (letters.length === 1 && q.codePointAt(0)! > 0x7f);
+};
+
+/**
  * The file browser.
  *
  * Lifted out of pages3.tsx, which held this alongside Settings, Users and the
@@ -775,7 +785,7 @@ export function FilesPage() {
                 instant it is typed; this offers the slower, wider thing only
                 once the query is worth the walk — rather than a second box
                 that looks identical and behaves differently. */}
-              {filter.trim().length >= 2 && !hits && (
+              {worthSearching(filter.trim()) && !hits && (
                 <button className="search-wider" onClick={() => startSearch(poolRoot)}>
                   Search all of <span className="mono">{poolRoot}</span> for “{filter.trim()}”
                   {!rows.length && <span className="muted"> — nothing in this folder matches</span>}

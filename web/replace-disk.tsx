@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { bytes, post, useResource } from "./api";
+import { bytes, post, useResource, when } from "./api";
 import { ErrorBanner, Loading } from "./components";
 import { Input, JobProgress, Modal, Select, Toggle } from "./ui";
 
@@ -12,6 +12,11 @@ interface Faulted {
   model: string | null;
   serial: string | null;
   size: number | null;
+  /**
+   * What the console last saw behind this member, when the NAS can no longer
+   * read it. Remembered, so it is always shown as such.
+   */
+  lastSeen?: { device: string; model: string; serial: string; size: number; at: number } | null;
   /** What the server expects typed back before it acts on this member. */
   confirmWith: string;
 }
@@ -76,6 +81,11 @@ export function ReplaceDiskWizard({
   // is chosen until somebody chooses.
   const picked = target ?? (faulted.length === 1 ? faulted[0] : null);
   const alreadyOffline = picked?.status === "OFFLINE";
+  // A member the NAS cannot read is described by what the console remembers
+  // of it — the serial above all, since that is what is printed on the drive.
+  const seen = picked?.lastSeen ?? null;
+  const serial = picked?.serial ?? (seen?.serial || null);
+  const size = picked?.size ?? (seen?.size || null);
   const newDrive = spare.find((d) => d.name === chosen) ?? null;
   const newConfirm = newDrive ? newDrive.serial || newDrive.name : "";
 
@@ -232,7 +242,8 @@ export function ReplaceDiskWizard({
                 <option value="">Choose a member…</option>
                 {faulted.map((f) => (
                   <option key={f.guid} value={f.guid ?? ""}>
-                    {f.device ?? "missing device"} — {f.status.toLowerCase()}
+                    {f.device ?? (f.lastSeen ? `last seen as ${f.lastSeen.device}` : "missing device")} —{" "}
+                    {f.status.toLowerCase()}
                   </option>
                 ))}
               </Select>
@@ -242,20 +253,22 @@ export function ReplaceDiskWizard({
               <div className="failed-disk">
                 <div className="failed-disk-head">
                   <span className="pill bad">{picked.status.toLowerCase()}</span>
-                  <strong>{picked.device ?? "no longer visible"}</strong>
+                  <strong>
+                    {picked.device ?? (seen ? `no longer visible · last seen as ${seen.device}` : "no longer visible")}
+                  </strong>
                 </div>
                 <div className="kv" style={{ marginTop: 12 }}>
                   <div>
                     <span>Serial to look for</span>
-                    <b className="mono">{picked.serial ?? "unknown"}</b>
+                    <b className="mono">{serial ?? "unknown"}</b>
                   </div>
                   <div>
                     <span>Model</span>
-                    <b>{picked.model ?? "unknown"}</b>
+                    <b>{picked.model ?? (seen?.model || "unknown")}</b>
                   </div>
                   <div>
                     <span>Size</span>
-                    <b>{picked.size ? bytes(picked.size) : "unknown"}</b>
+                    <b>{size ? bytes(size) : "unknown"}</b>
                   </div>
                   <div>
                     <span>In</span>
@@ -264,7 +277,14 @@ export function ReplaceDiskWizard({
                     </b>
                   </div>
                 </div>
-                {!picked.serial && (
+                {!picked.serial && seen && (
+                  <p className="modal-text" style={{ color: "var(--warn)" }}>
+                    The NAS can no longer read this drive. The serial, model and size above are what this console last
+                    saw behind this member, as <strong className="mono">{seen.device}</strong>, {when(seen.at)} —
+                    remembered, not read from the drive now. Check the serial against the label before pulling it.
+                  </p>
+                )}
+                {!serial && (
                   <p className="modal-text" style={{ color: "var(--warn)" }}>
                     The NAS can no longer read this drive, so it cannot tell you the serial. Match it by which bay is
                     empty in the map, or by the serials of the drives that <em>are</em> still reporting.
@@ -305,12 +325,10 @@ export function ReplaceDiskWizard({
           </p>
           <ol className="plain-steps">
             <li>
-              Find the drive with serial <strong className="mono">{picked?.serial ?? "unknown"}</strong> and pull it.
+              Find the drive with serial <strong className="mono">{serial ?? "unknown"}</strong>
+              {!picked?.serial && seen ? " (as last seen)" : ""} and pull it.
             </li>
-            <li>
-              Put the new drive in the same bay. It should be at least{" "}
-              {picked?.size ? bytes(picked.size) : "the same size"}.
-            </li>
+            <li>Put the new drive in the same bay. It should be at least {size ? bytes(size) : "the same size"}.</li>
             <li>Come back here and scan.</li>
           </ol>
           <p className="modal-text">
@@ -352,7 +370,7 @@ export function ReplaceDiskWizard({
                   </option>
                 ))}
               </Select>
-              {picked?.size && newDrive && newDrive.size < picked.size && (
+              {size && newDrive && newDrive.size < size && (
                 <p className="modal-text" style={{ color: "var(--bad)" }}>
                   That drive is smaller than the one it replaces. ZFS will refuse.
                 </p>

@@ -53,8 +53,11 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
   // for a viewer nobody has restricted. Every read below that names a path
   // checks it against this, and writes never get here from a scoped account.
   const scope = scopeOf(ctx.me);
+  // The routes that only read answer a read and nothing else: answered
+  // whatever the method, a write sent to one of them came back looking done.
+  const reading = method === "GET" || method === "HEAD";
 
-  if (path === "/api/files") {
+  if (path === "/api/files" && reading) {
     // Confined to /mnt: everything a storage console has business showing is
     // under it, and letting the path float free would turn a read-only browser
     // into a way to page through /etc.
@@ -134,7 +137,7 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
    * media is cached locally and served with ranges so seeking works, while
    * images and documents stream straight through.
    */
-  if (path === "/api/files/content" || path === "/api/files/download") {
+  if ((path === "/api/files/content" || path === "/api/files/download") && reading) {
     const raw = url.searchParams.get("path");
     if (!raw) throw new Error("Which file?");
     const target = tidyPath(underMnt(raw));
@@ -237,7 +240,9 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
         entries: (acl.acl ?? []).map((e) => ({
           tag: e.tag,
           id: e.id,
-          who: e.who ?? null,
+          // The NAS names nobody here: a named entry comes with its number
+          // and a null. The names are in the lists fetched alongside.
+          who: e.who ?? nameOfEntry(e.tag, e.id, users, groups),
           isDefault: e.default === true,
           perms: { read: !!e.perms?.READ, write: !!e.perms?.WRITE, execute: !!e.perms?.EXECUTE },
         })),
@@ -499,10 +504,14 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
    * it is found and Stop actually stops. The console already speaks SSE for
    * the live figures on Home, so this is a pattern the front end has.
    */
-  if (path === "/api/files/search") {
+  if (path === "/api/files/search" && reading) {
     const asked = tidyPath(underMnt(url.searchParams.get("root") ?? "/mnt"));
     const query = (url.searchParams.get("q") ?? "").trim();
-    if (query.length < 2) {
+    // Counted in characters, not in the units a string is stored in, and one
+    // is enough when it is not a plain letter: a single 中 or £ is a whole word
+    // or a whole sign, where a single "a" matches nearly every file there is.
+    const letters = [...query];
+    if (letters.length < 2 && !(letters.length === 1 && query.codePointAt(0)! > 0x7f)) {
       json(res, 400, { error: "Search for at least two characters." });
       return true;
     }
@@ -627,7 +636,13 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
     const conn = store.get(url.searchParams.get("c"));
     if (!conn) throw new Error("No TrueNAS server is configured.");
 
-    const folder = await nas.call<Record<string, unknown>>("filesystem.stat", [dir]).catch(() => null);
+    // The folder and whatever already has the name, asked about together:
+    // two questions that do not depend on each other, and a round trip saved
+    // on every file.
+    const [folder, existing] = await Promise.all([
+      nas.call<Record<string, unknown>>("filesystem.stat", [dir]).catch(() => null),
+      nas.call<Record<string, unknown>>("filesystem.stat", [target]).catch(() => null),
+    ]);
     if (!folder || String(folder.type) !== "DIRECTORY") {
       json(res, 400, { error: "That folder is not there any more." });
       return true;
@@ -638,7 +653,6 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
      * a share, from another tab — was replaced without a word. Replacing is
      * still possible, and has to be said.
      */
-    const existing = await nas.call<Record<string, unknown>>("filesystem.stat", [target]).catch(() => null);
     const overwrite = url.searchParams.get("overwrite") === "1";
     if (existing && String(existing.type) !== "FILE") {
       json(res, 409, { error: `There is already a folder called ${name} here.`, exists: true });
@@ -696,10 +710,14 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
      * a file put into somebody's share from here was one they could see and
      * not change. Best effort: a file that arrived and kept the wrong owner
      * has still arrived.
+     *
+     * Not when the folder is root's own: the file already is too, and the
+     * chown was a job started and waited for that changed nothing — most of
+     * the seconds a twelve-byte upload took.
      */
     const uid = Number(folder.uid);
     const gid = Number(folder.gid);
-    if (Number.isInteger(uid) && Number.isInteger(gid)) {
+    if (Number.isInteger(uid) && Number.isInteger(gid) && (uid !== 0 || gid !== 0)) {
       await nas
         .runJob("filesystem.chown", [{ path: target, uid, gid, options: { recursive: false, traverse: false } }])
         .catch(() => undefined);
@@ -797,6 +815,18 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
   }
 
   return false;
+}
+
+/** The user or group a named ACL entry is for, when it is one this console lists. */
+function nameOfEntry(
+  tag: string,
+  id: number,
+  users: Array<Record<string, unknown>>,
+  groups: Array<Record<string, unknown>>,
+): string | null {
+  if (tag === "USER") return (users.find((u) => u.uid === id)?.username as string | undefined) ?? null;
+  if (tag === "GROUP") return (groups.find((g) => g.gid === id)?.group as string | undefined) ?? null;
+  return null;
 }
 
 /** Where a path really is, once any symlink in it has been followed. */

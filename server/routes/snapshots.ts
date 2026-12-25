@@ -48,18 +48,7 @@ export async function handleSnapshotRoutes(ctx: NasRouteContext): Promise<boolea
         ? found.filter((s) => s.dataset === dataset || String(s.dataset).startsWith(`${dataset}/`))
         : found;
       const items = snaps
-        .map((s) => {
-          const props = (s.properties ?? {}) as Record<string, { value?: string; parsed?: unknown }>;
-          return {
-            name: s.name,
-            dataset: s.dataset ?? String(s.name).split("@")[0],
-            snapshot: s.snapshot_name ?? String(s.name).split("@")[1],
-            used: num(props.used),
-            referenced: num(props.referenced),
-            createdAt: epochMs(props.creation?.parsed),
-            held: Object.keys((s.holds ?? {}) as Record<string, unknown>).length > 0,
-          };
-        })
+        .map(snapshotRow)
         // Newest first, by when it was taken rather than by what it is called.
         .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0) || String(a.name).localeCompare(String(b.name)));
       // ?full=1 says how many there are and whether the list was cut short.
@@ -75,7 +64,11 @@ export async function handleSnapshotRoutes(ctx: NasRouteContext): Promise<boolea
       // rejects a create carrying the two of them.
       if (optStr(b, "namingSchema")) payload.naming_schema = optStr(b, "namingSchema");
       else payload.name = optStr(b, "name") ?? defaultSnapshotName();
-      json(res, 200, await nas.call("zfs.snapshot.create", [payload]));
+      json(
+        res,
+        200,
+        snapshotRow((await nas.call<Record<string, unknown> | null>("zfs.snapshot.create", [payload])) ?? {}),
+      );
       return true;
     }
     if (method === "DELETE") {
@@ -202,48 +195,34 @@ export async function handleSnapshotRoutes(ctx: NasRouteContext): Promise<boolea
   if (path === "/api/snapshot-tasks") {
     if (method === "GET") {
       const tasks = await nas.call<Array<Record<string, unknown>>>("pool.snapshottask.query");
-      json(
-        res,
-        200,
-        tasks.map((t) => ({
-          id: t.id,
-          dataset: t.dataset,
-          recursive: t.recursive,
-          enabled: t.enabled,
-          namingSchema: t.naming_schema,
-          lifetimeValue: t.lifetime_value,
-          lifetimeUnit: t.lifetime_unit,
-          schedule: t.schedule,
-          allowEmpty: t.allow_empty,
-          state: (t.state as { state?: string })?.state ?? null,
-        })),
-      );
+      json(res, 200, tasks.map(taskRow));
       return true;
     }
     if (method === "POST") {
       const b = await bodyOf(req);
-      json(
-        res,
-        200,
-        await nas.call("pool.snapshottask.create", [
-          {
-            dataset: str(b, "dataset"),
-            recursive: b.recursive === true,
-            enabled: b.enabled !== false,
-            naming_schema: optStr(b, "namingSchema") ?? "auto-%Y-%m-%d_%H-%M",
-            lifetime_value: Math.max(1, Number(b.lifetimeValue ?? 2)),
-            lifetime_unit: String(b.lifetimeUnit ?? "WEEK"),
-            schedule: cronOf(b.schedule),
-            allow_empty: b.allowEmpty !== false,
-          },
-        ]),
-      );
+      const made = await nas.call<Record<string, unknown> | null>("pool.snapshottask.create", [
+        {
+          dataset: str(b, "dataset"),
+          recursive: b.recursive === true,
+          enabled: b.enabled !== false,
+          naming_schema: optStr(b, "namingSchema") ?? "auto-%Y-%m-%d_%H-%M",
+          lifetime_value: Math.max(1, Number(b.lifetimeValue ?? 2)),
+          lifetime_unit: String(b.lifetimeUnit ?? "WEEK"),
+          schedule: cronOf(b.schedule),
+          allow_empty: b.allowEmpty !== false,
+        },
+      ]);
+      json(res, 200, taskRow(made ?? {}));
       return true;
     }
     if (method === "PUT") {
       const b = await bodyOf(req);
       const existing = await taskOf(nas, Number(url.searchParams.get("id")));
-      json(res, 200, await nas.call("pool.snapshottask.update", [existing.id, taskPatch(existing, b)]));
+      const saved = await nas.call<Record<string, unknown> | null>("pool.snapshottask.update", [
+        existing.id,
+        taskPatch(existing, b),
+      ]);
+      json(res, 200, taskRow(saved ?? {}));
       return true;
     }
     if (method === "DELETE") {
@@ -259,12 +238,74 @@ export async function handleSnapshotRoutes(ctx: NasRouteContext): Promise<boolea
 
   const taskRun = /^\/api\/snapshot-tasks\/(\d+)\/run$/.exec(path);
   if (taskRun && method === "POST") {
-    await nas.call("pool.snapshottask.run", [Number(taskRun[1])]);
-    json(res, 200, { ok: true });
+    const task = await taskOf(nas, Number(taskRun[1]));
+    // Looked at before the run: afterwards a snapshot that was taken would
+    // itself be the reason nothing has been written since.
+    const idle =
+      task.allow_empty === false && (await nothingWritten(nas, String(task.dataset), task.recursive === true));
+    await nas.call("pool.snapshottask.run", [task.id]);
+    // A schedule set to skip when nothing changed answers a run with nothing
+    // at all, which on the page was a button that did not work.
+    json(
+      res,
+      200,
+      idle
+        ? { ok: true, taken: false, message: "Nothing changed since the last snapshot, so no snapshot was taken." }
+        : { ok: true, taken: true },
+    );
     return true;
   }
 
   return false;
+}
+
+/** One snapshot, as the list shows it; taking one answers with the same row. */
+function snapshotRow(s: Record<string, unknown>) {
+  const props = (s.properties ?? {}) as Record<string, { value?: string; parsed?: unknown }>;
+  return {
+    name: s.name,
+    dataset: s.dataset ?? String(s.name).split("@")[0],
+    snapshot: s.snapshot_name ?? String(s.name).split("@")[1],
+    used: num(props.used),
+    referenced: num(props.referenced),
+    createdAt: epochMs(props.creation?.parsed),
+    held: Object.keys((s.holds ?? {}) as Record<string, unknown>).length > 0,
+  };
+}
+
+/** One schedule, as the list shows it. */
+function taskRow(t: Record<string, unknown>) {
+  return {
+    id: t.id,
+    dataset: t.dataset,
+    recursive: t.recursive,
+    enabled: t.enabled,
+    namingSchema: t.naming_schema,
+    lifetimeValue: t.lifetime_value,
+    lifetimeUnit: t.lifetime_unit,
+    schedule: t.schedule,
+    allowEmpty: t.allow_empty,
+    state: (t.state as { state?: string })?.state ?? null,
+  };
+}
+
+/**
+ * Whether nothing has been written to a dataset since its last snapshot.
+ *
+ * ZFS keeps the figure itself, as `written`: the bytes that have changed since
+ * the newest snapshot. A recursive schedule covers the datasets underneath as
+ * well, so all of them have to be at zero. Anything that cannot be read counts
+ * as "something may have changed".
+ */
+async function nothingWritten(nas: NasRouteContext["nas"], dataset: string, recursive: boolean): Promise<boolean> {
+  const rows = await nas
+    .call<Array<{ id?: string; properties?: { written?: { parsed?: unknown } } }>>("zfs.dataset.query", [
+      [["id", "^", dataset]],
+      { extra: { flat: true, properties: ["written"] } },
+    ])
+    .catch(() => null);
+  const covered = (rows ?? []).filter((d) => d.id === dataset || (recursive && String(d.id).startsWith(`${dataset}/`)));
+  return covered.length > 0 && covered.every((d) => d.properties?.written?.parsed === 0);
 }
 
 /** How many snapshots are asked for at a time, and where the console stops. */

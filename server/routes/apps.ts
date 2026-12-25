@@ -60,6 +60,16 @@ export async function handleAppRoutes(ctx: NasRouteContext): Promise<boolean> {
   if (appAction && method === "POST") {
     const name = appNameOf(appAction[1]);
     const action = appAction[2];
+    if (action === "upgrade") {
+      // Asked before anything is started or expected: an update with nothing
+      // to update to was a job that failed a minute later, after the watcher
+      // had already been told the app was about to go down.
+      const rows = await nas.call<AppRow[] | null>("app.query", [[["name", "=", name]]]);
+      const row = (rows ?? []).find((a) => a.name === name);
+      if (!row) throw new Error(`There is no app called "${name}".`);
+      if (row.upgrade_available !== true)
+        throw new Error(`${appTitle(name, row.metadata?.title)} is already up to date.`);
+    }
     // The watcher reports an app that stops running. This one is about to,
     // because somebody here asked.
     // A plain Stop is meant to stay stopped: that one is never reported. A
@@ -202,7 +212,7 @@ export async function handleAppRoutes(ctx: NasRouteContext): Promise<boolean> {
     return true;
   }
 
-  if (path === "/api/catalog") {
+  if (path === "/api/catalog" && method === "GET") {
     const q = url.searchParams.get("q")?.toLowerCase() ?? "";
     const category = url.searchParams.get("category") ?? "";
     const rows = await nas.call<Array<Record<string, unknown>>>("app.available", [
@@ -243,7 +253,7 @@ export async function handleAppRoutes(ctx: NasRouteContext): Promise<boolean> {
    * it, so installing can be a real form rather than "defaults, then go and
    * fix it in TrueNAS".
    */
-  if (path === "/api/catalog/app/schema") {
+  if (path === "/api/catalog/app/schema" && method === "GET") {
     const name = str({ name: url.searchParams.get("name") }, "name");
     const train = url.searchParams.get("train") ?? "stable";
     const d = await nas.call<Record<string, unknown>>("catalog.get_app_details", [name, { train }]);
@@ -253,7 +263,7 @@ export async function handleAppRoutes(ctx: NasRouteContext): Promise<boolean> {
     return true;
   }
 
-  if (path === "/api/catalog/app") {
+  if (path === "/api/catalog/app" && method === "GET") {
     const name = str({ name: url.searchParams.get("name") }, "name");
     const train = url.searchParams.get("train");
     const filters: unknown[] = [["name", "=", name]];

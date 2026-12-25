@@ -48,6 +48,70 @@ export const replName = (t: Task): string => String(t.name || "").trim() || `cop
 const when = (t: Task) => t.job?.time_finished?.$date ?? t.state?.datetime?.$date ?? null;
 const stateOf = (t: Task) => t.job?.state ?? t.state?.state ?? null;
 
+/*
+ * One row of each list, as the page shows it. The routes that make a schedule
+ * answer with the same row: what the NAS hands back from a create is its whole
+ * record, and for a cloud task that record carries the account's secret key.
+ */
+const scrubRow = (t: Task, pool: string) => ({
+  id: t.id,
+  pool,
+  schedule: t.schedule,
+  enabled: t.enabled !== false,
+  description: t.description ?? "",
+  confirmName: scrubName({ ...t, pool_name: pool }),
+});
+const smartRow = (t: Task) => ({
+  id: t.id,
+  type: t.type,
+  allDisks: t.all_disks === true,
+  disks: Array.isArray(t.disks) ? t.disks.length : 0,
+  schedule: t.schedule,
+  description: t.desc ?? "",
+  confirmName: smartName(t),
+});
+const cloudRow = (t: Task) => {
+  const cred = t.credentials as { name?: string; provider?: string | { type?: string } } | undefined;
+  const attrs = (t.attributes ?? {}) as Record<string, unknown>;
+  return {
+    id: t.id,
+    description: t.description ?? "",
+    path: t.path,
+    direction: t.direction === "PULL" ? "PULL" : "PUSH",
+    transferMode: String(t.transfer_mode ?? "COPY"),
+    confirmName: cloudName(t),
+    provider: typeof cred?.provider === "string" ? cred.provider : (cred?.provider?.type ?? ""),
+    credential: cred?.name ?? "",
+    bucket: attrs.bucket ?? null,
+    folder: attrs.folder ?? "",
+    schedule: t.schedule,
+    enabled: t.enabled !== false,
+    state: stateOf(t),
+    lastAt: when(t),
+  };
+};
+const replRow = (t: Task) => ({
+  id: t.id,
+  name: t.name,
+  transport: t.transport,
+  source: Array.isArray(t.source_datasets) ? t.source_datasets : [],
+  target: t.target_dataset,
+  schedule: t.schedule,
+  enabled: t.enabled !== false,
+  state: stateOf(t),
+  lastAt: when(t),
+  confirmName: replName(t),
+});
+
+/**
+ * What a provider says when it will not have the key, in the spellings S3, B2
+ * and Storj use. Creating a cloud task tries the account against the bucket,
+ * and a wrong key comes back as the provider's own error under a NAS field
+ * name — true, and no help to somebody who only pasted a key.
+ */
+const ACCOUNT_REFUSED =
+  /InvalidAccessKeyId|SignatureDoesNotMatch|InvalidClientTokenId|AccessDenied|bad_auth_token|unauthori[sz]ed|forbidden|credential|\b40[13]\b/i;
+
 export async function handleSafetyRoutes(ctx: NasRouteContext): Promise<boolean> {
   const { path, method, req, res, nas } = ctx;
   if (!path.startsWith("/api/safety") && !path.startsWith("/api/datasets/")) return false;
@@ -79,60 +143,15 @@ export async function handleSafetyRoutes(ctx: NasRouteContext): Promise<boolean>
           p.scan?.function === "SCRUB" && p.scan.state === "FINISHED" ? (p.scan.end_time?.$date ?? null) : null,
         scrubErrors: (p.scan as { errors?: number } | null)?.errors ?? 0,
       })),
-      scrubs: (scrubs ?? []).map((t) => ({
-        id: t.id,
-        pool: (t.pool_name as string) ?? poolName(t.pool),
-        schedule: t.schedule,
-        enabled: t.enabled !== false,
-        description: t.description ?? "",
-        confirmName: scrubName({ ...t, pool_name: (t.pool_name as string) ?? poolName(t.pool) }),
-      })),
-      smartTests: (smart ?? []).map((t) => ({
-        id: t.id,
-        type: t.type,
-        allDisks: t.all_disks === true,
-        disks: Array.isArray(t.disks) ? t.disks.length : 0,
-        schedule: t.schedule,
-        description: t.desc ?? "",
-        confirmName: smartName(t),
-      })),
-      cloud: (cloud ?? []).map((t) => {
-        const cred = t.credentials as { name?: string; provider?: string | { type?: string } } | undefined;
-        const attrs = (t.attributes ?? {}) as Record<string, unknown>;
-        return {
-          id: t.id,
-          description: t.description ?? "",
-          path: t.path,
-          direction: t.direction === "PULL" ? "PULL" : "PUSH",
-          transferMode: String(t.transfer_mode ?? "COPY"),
-          confirmName: cloudName(t),
-          provider: typeof cred?.provider === "string" ? cred.provider : (cred?.provider?.type ?? ""),
-          credential: cred?.name ?? "",
-          bucket: attrs.bucket ?? null,
-          folder: attrs.folder ?? "",
-          schedule: t.schedule,
-          enabled: t.enabled !== false,
-          state: stateOf(t),
-          lastAt: when(t),
-        };
-      }),
+      scrubs: (scrubs ?? []).map((t) => scrubRow(t, (t.pool_name as string) ?? poolName(t.pool))),
+      smartTests: (smart ?? []).map(smartRow),
+      cloud: (cloud ?? []).map(cloudRow),
       credentials: (creds ?? []).map((c) => ({
         id: c.id,
         name: c.name,
         provider: typeof c.provider === "string" ? c.provider : ((c.provider as { type?: string })?.type ?? ""),
       })),
-      replication: (repl ?? []).map((t) => ({
-        id: t.id,
-        name: t.name,
-        transport: t.transport,
-        source: Array.isArray(t.source_datasets) ? t.source_datasets : [],
-        target: t.target_dataset,
-        schedule: t.schedule,
-        enabled: t.enabled !== false,
-        state: stateOf(t),
-        lastAt: when(t),
-        confirmName: replName(t),
-      })),
+      replication: (repl ?? []).map(replRow),
       snapshotTasks: (snapTasks ?? []).filter((t) => t.enabled !== false).length,
       encrypted: (datasets ?? []).map((d) => ({
         id: d.id,
@@ -154,19 +173,18 @@ export async function handleSafetyRoutes(ctx: NasRouteContext): Promise<boolean>
   if (path === "/api/safety/scrubs" && method === "POST") {
     const b = await bodyOf(req);
     const pool = str(b, "pool");
-    json(res, 200, {
-      id: await nas.call("pool.scrub.create", [
-        {
-          pool: await poolIdOf(nas, pool),
-          // Skip when the last scrub was recent; 35 days makes a monthly
-          // schedule scrub exactly once a month however the calendar falls.
-          threshold: Number(b.threshold ?? 35),
-          description: optStr(b, "description") ?? `Monthly scrub of ${pool}`,
-          schedule: cronOf(b.schedule ?? { minute: "0", hour: "3", dom: "1" }),
-          enabled: true,
-        },
-      ]),
-    });
+    const made = await nas.call<Task | null>("pool.scrub.create", [
+      {
+        pool: await poolIdOf(nas, pool),
+        // Skip when the last scrub was recent; 35 days makes a monthly
+        // schedule scrub exactly once a month however the calendar falls.
+        threshold: Number(b.threshold ?? 35),
+        description: optStr(b, "description") ?? `Monthly scrub of ${pool}`,
+        schedule: cronOf(b.schedule ?? { minute: "0", hour: "3", dom: "1" }),
+        enabled: true,
+      },
+    ]);
+    json(res, 200, scrubRow(made ?? ({} as Task), pool));
     return true;
   }
   const scrubDel = /^\/api\/safety\/scrubs\/(\d+)$/.exec(path);
@@ -193,17 +211,16 @@ export async function handleSafetyRoutes(ctx: NasRouteContext): Promise<boolean>
     const { minute: _m, ...schedule } = cronOf(
       b.schedule ?? (type === "SHORT" ? { hour: "2", dow: "0" } : { hour: "2", dom: "15" }),
     );
-    json(res, 200, {
-      id: await nas.call("smart.test.create", [
-        {
-          disks: [],
-          all_disks: true,
-          type,
-          desc: optStr(b, "description") ?? `${type === "SHORT" ? "Weekly short" : "Monthly long"} self-test`,
-          schedule,
-        },
-      ]),
-    });
+    const made = await nas.call<Task | null>("smart.test.create", [
+      {
+        disks: [],
+        all_disks: true,
+        type,
+        desc: optStr(b, "description") ?? `${type === "SHORT" ? "Weekly short" : "Monthly long"} self-test`,
+        schedule,
+      },
+    ]);
+    json(res, 200, smartRow(made ?? ({} as Task)));
     return true;
   }
   const smartDel = /^\/api\/safety\/smart-tests\/(\d+)$/.exec(path);
@@ -255,8 +272,8 @@ export async function handleSafetyRoutes(ctx: NasRouteContext): Promise<boolean>
     if (direction === "PULL" || transferMode === "SYNC") confirmed(b, localPath);
     const credential = Number(b.credential);
     if (!Number.isInteger(credential) || credential <= 0) throw new Error("Choose the cloud account to use.");
-    json(res, 200, {
-      id: await nas.call("cloudsync.create", [
+    const made = await nas
+      .call<Task | null>("cloudsync.create", [
         {
           description: str(b, "description"),
           path: localPath,
@@ -271,8 +288,17 @@ export async function handleSafetyRoutes(ctx: NasRouteContext): Promise<boolean>
           enabled: true,
           snapshot: b.snapshot !== false,
         },
-      ]),
-    });
+      ])
+      .catch((e: unknown) => {
+        const said = e instanceof Error ? e.message : String(e);
+        if (!ACCOUNT_REFUSED.test(said)) throw e;
+        // The NAS's field name in front of the provider's answer says nothing
+        // to the person; the provider's own words stay, because they are the
+        // only clue to which part of the key is wrong.
+        const reason = said.replace(/^\[[A-Z]+\]\s*/, "").replace(/^cloud_sync_create\.[\w.]+:\s*/, "");
+        throw new Error(`The cloud account was refused: ${reason}`, { cause: e });
+      });
+    json(res, 200, cloudRow(made ?? ({} as Task)));
     return true;
   }
   const cloudRun = /^\/api\/safety\/cloud\/(\d+)\/run$/.exec(path);
@@ -304,26 +330,25 @@ export async function handleSafetyRoutes(ctx: NasRouteContext): Promise<boolean>
     const target = str(b, "target");
     if (target === source || target.startsWith(`${source}/`))
       throw new Error("The copy cannot live inside what it copies.");
-    json(res, 200, {
-      id: await nas.call("replication.create", [
-        {
-          name: optStr(b, "name") ?? `Copy ${source} to ${target}`,
-          direction: "PUSH",
-          transport: "LOCAL",
-          source_datasets: [source],
-          target_dataset: target,
-          recursive: b.recursive !== false,
-          auto: true,
-          schedule: cronOf(b.schedule ?? { minute: "0", hour: "4" }),
-          // Keep on the copy what is kept on the source: expiring a snapshot
-          // here expires it there too, so the copy never outgrows the original.
-          retention_policy: "SOURCE",
-          name_regex: ".*",
-          readonly: "SET",
-          enabled: true,
-        },
-      ]),
-    });
+    const made = await nas.call<Task | null>("replication.create", [
+      {
+        name: optStr(b, "name") ?? `Copy ${source} to ${target}`,
+        direction: "PUSH",
+        transport: "LOCAL",
+        source_datasets: [source],
+        target_dataset: target,
+        recursive: b.recursive !== false,
+        auto: true,
+        schedule: cronOf(b.schedule ?? { minute: "0", hour: "4" }),
+        // Keep on the copy what is kept on the source: expiring a snapshot
+        // here expires it there too, so the copy never outgrows the original.
+        retention_policy: "SOURCE",
+        name_regex: ".*",
+        readonly: "SET",
+        enabled: true,
+      },
+    ]);
+    json(res, 200, replRow(made ?? ({} as Task)));
     return true;
   }
   const replRun = /^\/api\/safety\/replication\/(\d+)\/run$/.exec(path);
@@ -366,6 +391,25 @@ export async function handleSafetyRoutes(ctx: NasRouteContext): Promise<boolean>
       return true;
     }
     confirmed(b, id);
+    // Asked first, because the NAS's own refusal is "does not have it's own
+    // encryption key", which says neither why nor what to do instead.
+    const [row] =
+      (await nas
+        .call<Array<Record<string, unknown>>>("pool.dataset.query", [
+          [["id", "=", id]],
+          { extra: { properties: ["keyformat"], retrieve_children: false } },
+        ])
+        .catch(() => null)) ?? [];
+    const format = ((row?.key_format ?? row?.keyformat) as { value?: string } | undefined)?.value;
+    if (String(format ?? "").toUpperCase() === "PASSPHRASE") {
+      throw new Error(
+        `${id} is locked with a passphrase, so there is no key to export. The passphrase is the key: keep it somewhere safe.`,
+      );
+    }
+    const root = row?.encryption_root;
+    if (typeof root === "string" && root !== id) {
+      throw new Error(`${id} is encrypted as part of ${root} and has no key of its own. Export the key of ${root}.`);
+    }
     const key = await nas.runJob("pool.dataset.export_key", [id]);
     if (!key.result) {
       throw new Error(

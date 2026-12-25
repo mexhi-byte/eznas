@@ -1,5 +1,16 @@
 import { useCallback, useEffect, useState, type ReactElement } from "react";
-import { ApiError, del, get, getConnection, post, put, setConnection, useResource } from "./api";
+import {
+  ApiError,
+  del,
+  get,
+  getConnection,
+  post,
+  put,
+  retryFailed,
+  setConnection,
+  setNasAnswering,
+  useResource,
+} from "./api";
 import { FailedJobs, Modal, Tabs } from "./ui";
 import { Icons, TAGLINE } from "./components";
 import { DatasetsPage, StoragePage } from "./storage";
@@ -369,7 +380,20 @@ function Shell({ me, build, onOut }: { me: Me; build: Build | null; onOut: () =>
   // Skipping is for this tab only: a console with no server is a console
   // that cannot do anything, so the question comes back next time.
   const [skipSetup, setSkipSetup] = useState(() => sessionStorage.getItem("eznas:skip-setup") === "1");
-  const { data: health } = useResource<{ connected: boolean; error: string | null }>("/api/health", 15_000);
+  const { data: health, reload: reloadHealth } = useResource<{ connected: boolean; error: string | null }>(
+    "/api/health",
+    15_000,
+  );
+  const [checking, setChecking] = useState(false);
+  /*
+   * Only a server that exists can be unreachable: with none configured the
+   * health check also says "not connected", and the page already explains
+   * that in its own words.
+   */
+  const down = Boolean(health && !health.connected && conns?.length);
+  // Told to the pages' error banners, which name the NAS as the reason while
+  // it is down and ask again for what failed once it is back.
+  useEffect(() => setNasAnswering(!down), [down]);
   const [showNotifs, setShowNotifs] = useState(false);
   const [outError, setOutError] = useState<string | null>(null);
   const admin = me.role === "admin";
@@ -602,6 +626,28 @@ function Shell({ me, build, onOut }: { me: Me; build: Build | null; onOut: () =>
             {unseen + alertCount > 0 && <span className="bell-dot">{unseen + alertCount}</span>}
           </button>
         </div>
+
+        {down && (
+          <div className="error-banner with-action" role="status">
+            <div>
+              <strong>The NAS is not answering</strong>
+              {health?.error && <div>{health.error}</div>}
+              <div>
+                Anything still on screen is what was last loaded. This goes away by itself when the NAS answers again.
+              </div>
+            </div>
+            <button
+              className="btn small"
+              disabled={checking}
+              onClick={() => {
+                setChecking(true);
+                void Promise.all([reloadHealth(), retryFailed()]).finally(() => setChecking(false));
+              }}
+            >
+              {checking ? "Trying…" : "Retry"}
+            </button>
+          </div>
+        )}
 
         <FailedJobs />
 

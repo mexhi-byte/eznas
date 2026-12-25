@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Route } from "@playwright/test";
 
 /**
  * The first ten minutes, in a browser, against the mock.
@@ -116,6 +116,50 @@ test("every page renders against the mock", async ({ page }) => {
   await page.goto("/#/sharing");
   await expect(page.getByText("Family", { exact: true })).toBeVisible();
   if (shots) await page.screenshot({ path: "docs/screenshots/shares.png" });
+});
+
+test("a NAS that stops answering is said to be, with a way to ask again", async ({ page }) => {
+  await signIn(page);
+  await expect(page.getByRole("button", { name: "demo-nas" })).toBeVisible({ timeout: 15_000 });
+
+  // What the console says while the NAS is off: its health check reports it,
+  // and everything asked of the NAS comes back a 502 with the reason.
+  const reason = "the NAS is not reachable";
+  const health = (route: Route) => route.fulfill({ status: 200, json: { connected: false, error: reason } });
+  const gone = (route: Route) => route.fulfill({ status: 502, json: { error: reason } });
+  await page.route("**/api/health*", health);
+  await page.route("**/api/safety*", gone);
+  await page.route("**/api/datasets*", gone);
+
+  await page.goto("/#/safety");
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Backups and checks" })).toBeVisible();
+
+  // The page: not empty, but saying why, with something to press.
+  const state = page.getByRole("alert").filter({ hasText: "The NAS is not answering" });
+  await expect(state).toBeVisible();
+  await expect(state).toContainText(reason);
+  await expect(state.getByRole("button", { name: "Retry" })).toBeVisible();
+
+  // The shell, on every page.
+  const banner = page.getByRole("status").filter({ hasText: "The NAS is not answering" });
+  await expect(banner).toBeVisible();
+  await expect(banner).toContainText(reason);
+
+  // Retry while it is still off asks again and says the same thing.
+  await state.getByRole("button", { name: "Retry" }).click();
+  await expect(state.getByRole("button", { name: "Retry" })).toBeVisible();
+  await expect(page.getByText("Scrubs", { exact: true })).toHaveCount(0);
+
+  // The NAS comes back. One press, and both the banner and the empty state
+  // give way to the page.
+  await page.unroute("**/api/health*", health);
+  await page.unroute("**/api/safety*", gone);
+  await page.unroute("**/api/datasets*", gone);
+  await banner.getByRole("button", { name: "Retry" }).click();
+  await expect(page.getByText("Scrubs", { exact: true })).toBeVisible();
+  await expect(banner).toHaveCount(0);
+  await expect(state).toHaveCount(0);
 });
 
 test("a destructive action waits for the name, typed", async ({ page }) => {

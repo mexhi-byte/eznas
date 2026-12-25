@@ -581,6 +581,21 @@ th.num {
   margin-bottom: 18px;
 }
 
+/* A failure with something to press: the words on the left, Retry on the right. */
+.error-banner.with-action {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+.error-banner.with-action strong {
+  display: block;
+  margin-bottom: 2px;
+}
+.error-banner.with-action .btn {
+  flex: none;
+}
+
 .skeleton {
   background: linear-gradient(90deg, rgba(255, 255, 255, 0.04), rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0.04));
   background-size: 200% 100%;

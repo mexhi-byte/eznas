@@ -132,6 +132,12 @@ export function HomePage({ go }: { go: Go }) {
   const nics = Object.values(now?.interfaces ?? {});
   const rx = nics.reduce((s, n) => s + n.received_bytes_rate, 0);
   const tx = nics.reduce((s, n) => s + n.sent_bytes_rate, 0);
+  const diskRead = now?.disks?.read_bytes ?? 0;
+  const diskWrite = now?.disks?.write_bytes ?? 0;
+  // The live feed keeps its own last minute of processor, memory and network.
+  // The drives' is kept here, a reading added as each one arrives.
+  const [drives, setDrives] = useState<{ at: typeof now; line: number[] }>({ at: null, line: [] });
+  if (now?.disks && drives.at !== now) setDrives({ at: now, line: [...drives.line.slice(-59), diskRead + diskWrite] });
 
   return (
     <>
@@ -263,6 +269,17 @@ export function HomePage({ go }: { go: Go }) {
             points={history.rx}
             color="#8b7bf5"
             foot="received ↓ and sent ↑, all interfaces"
+          />
+          <HealthCard
+            label="Drives"
+            metric="disk"
+            unit="rate"
+            marks={["read", "written"]}
+            value={`${rate(diskRead)} read · ${rate(diskWrite)} written`}
+            verdict={diskRead + diskWrite > 1024 ** 2 ? "Reading or writing right now." : "Quiet."}
+            points={drives.line}
+            color="var(--warn)"
+            foot="read and written, all drives"
           />
         </div>
       </Section>
@@ -505,6 +522,7 @@ function HealthCard({
   color,
   foot,
   unit,
+  marks,
 }: {
   label: string;
   metric: string;
@@ -514,6 +532,8 @@ function HealthCard({
   color: string;
   foot: string;
   unit?: string;
+  /** What the two directions of a rate are called, where arrows would not say. */
+  marks?: [string, string];
 }) {
   const [range, setRange] = useState<"live" | "day">("live");
   // Only fetched once the toggle is used: three history calls on every home
@@ -523,7 +543,7 @@ function HealthCard({
   const historic = (data?.points ?? []).map((p) => p.v[0] ?? 0);
   const summary = data?.summary;
   /*
-   * The network history has two series, received and sent. The summary the
+   * A rate's history has two series: received and sent, or read and written. The summary the
    * server sends is taken over both at once, so its "average" was the mean of
    * two different things and its range ran from the quieter direction's low to
    * the busier one's high. Each direction is worked out by itself here.
@@ -545,7 +565,9 @@ function HealthCard({
           {range === "live"
             ? value
             : down && up
-              ? `↓ ${fmt(down.mean, unit)} · ↑ ${fmt(up.mean, unit)} avg`
+              ? marks
+                ? `${fmt(down.mean, unit)} ${marks[0]} · ${fmt(up.mean, unit)} ${marks[1]} avg`
+                : `↓ ${fmt(down.mean, unit)} · ↑ ${fmt(up.mean, unit)} avg`
               : summary
                 ? `${fmt(summary.mean, unit)} avg`
                 : "…"}
@@ -553,11 +575,11 @@ function HealthCard({
       </div>
 
       {range === "live" ? (
-        <Sparkline points={points} max={metric === "network" ? undefined : 100} color={color} />
+        <Sparkline points={points} max={unit === "rate" ? undefined : 100} color={color} />
       ) : loading && !data ? (
         <div className="spark-placeholder">reading the last day…</div>
       ) : historic.length ? (
-        <Sparkline points={historic} max={metric === "network" ? undefined : 100} color={color} />
+        <Sparkline points={historic} max={unit === "rate" ? undefined : 100} color={color} />
       ) : (
         <div className="spark-placeholder">no history kept for this yet</div>
       )}
@@ -566,7 +588,7 @@ function HealthCard({
         {range === "live"
           ? verdict
           : down && up
-            ? `Peaked at ${fmt(down.max, unit)} received and ${fmt(up.max, unit)} sent.`
+            ? `Peaked at ${fmt(down.max, unit)} ${marks?.[0] ?? "received"} and ${fmt(up.max, unit)} ${marks?.[1] ?? "sent"}.`
             : summary
               ? `Between ${fmt(summary.min, unit)} and ${fmt(summary.max, unit)} over the day.`
               : "Nothing recorded."}
@@ -574,7 +596,7 @@ function HealthCard({
 
       <div className="card-foot-row">
         <span className="stat-foot">
-          {range === "live" ? foot : two ? "last 24 hours · line shows received" : "last 24 hours"}
+          {range === "live" ? foot : two ? `last 24 hours · line shows ${marks?.[0] ?? "received"}` : "last 24 hours"}
         </span>
         <button className="range-toggle" onClick={() => setRange(range === "live" ? "day" : "live")}>
           {range === "live" ? "24 hours" : "Live"}

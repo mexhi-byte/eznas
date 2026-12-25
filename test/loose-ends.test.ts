@@ -54,7 +54,11 @@ describe("a recursive permissions change from Files", () => {
 describe("stopping an app from the console", () => {
   const act = async (action: string) => {
     expectAppChange.mockClear();
-    const { ctx } = ctxFor(fakeNas({ "app.start": 11, "app.stop": 12 }), "POST", `/api/apps/plex/${action}`);
+    const { ctx } = ctxFor(
+      fakeNas({ "app.start": 11, "app.stop": 12, "app.query": [{ name: "plex", upgrade_available: true }] }),
+      "POST",
+      `/api/apps/plex/${action}`,
+    );
     await handleAppRoutes(ctx);
     return expectAppChange.mock.calls[0];
   };

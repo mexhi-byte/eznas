@@ -168,6 +168,21 @@ docs/AUDIT-2026-12.md, "Live test"):
   Pools, disks and apps with spaces in their names work. State files that
   cannot be read are kept aside instead of written over. `npm run dev:server`
   starts; `npm start` reads `.env`.
+- **With the NAS off, pages no longer come up empty.** Each says "The NAS is
+  not answering", gives the reason and offers Retry, and a banner across the
+  console stays until the NAS answers again.
+- Replace disk: a member the NAS can no longer read is shown with the serial,
+  model and size the console last saw behind it, marked as remembered.
+- A restart or shutdown asked for from the console is no longer reported as
+  the NAS not answering.
+- A small upload no longer waits on a job that changed nothing. Exporting the
+  key of a passphrase folder is refused in a sentence. Permissions name the
+  people behind numeric entries. Search takes a single 中 or £. A schedule
+  that skipped says nothing changed. Read-only off puts a share back on its
+  preset. A share whose pool is disconnected says so. Apply with nothing
+  waiting, and Update with nothing newer, are refused. A refused cloud key is
+  reported as the account. A write sent to a read-only address is no longer
+  answered as the read.
 
 ### Added
 
@@ -193,6 +208,12 @@ docs/AUDIT-2026-12.md, "Live test"):
   them and Escape closes only the top one; sign-in fields are labelled. The
   terminal starts at the right size and can reconnect. Viewers no longer see
   buttons the server would refuse.
+- An outage notice is followed by one all-clear saying how long the NAS was
+  unreachable.
+- Home: the last 24 hours of drive activity, beside processor, memory and
+  network.
+- A dataset can be encrypted with a key the NAS keeps. A new pool can have a
+  hot spare.
 
 ### Changed
 
