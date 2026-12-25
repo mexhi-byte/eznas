@@ -75,10 +75,13 @@ function shellServer(argv: string[], env: Record<string, string>): Promise<FakeN
         children.add(child);
         child.stdout!.on("data", (d: Buffer) => ws.readyState === ws.OPEN && ws.send(d));
         child.on("exit", () => ws.close());
+        // The shell may be gone before the last keystrokes reach it. That is
+        // the end of the session, not a failure of the test run.
+        child.stdin!.on("error", () => undefined);
         ws.send(JSON.stringify({ msg: "connected", id: "pty" }));
         return;
       }
-      child.stdin!.write(raw as Buffer);
+      if (child.exitCode === null && child.stdin!.writable) child.stdin!.write(raw as Buffer);
     });
     ws.on("close", () => child?.kill("SIGHUP"));
   });
