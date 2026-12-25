@@ -148,9 +148,14 @@ export function base64Command(inner: string): string {
   // happened to contain a NUL, satisfied the "looks like find output" check,
   // and reached the browser as a list of garbage paths.
   //
+  // Nothing but the payload may land between the sentinels. Where SIGPIPE is
+  // ignored, a command cut short by `head` complains on stderr instead of
+  // dying, and that text, printed to the terminal mid-payload, decoded as
+  // garbage. So stderr goes nowhere.
+  //
   // The sentinels are printed in two pieces so a shell echoing the command
   // line back cannot produce a matching pair.
-  return `printf '__B64'; printf '_BEGIN__'; { ${inner}; } | base64 | tr -d '\\n'; printf '__B64'; printf '_END__'`;
+  return `printf '__B64'; printf '_BEGIN__'; { ${inner}; } 2>/dev/null | base64 2>/dev/null | tr -d '\\n'; printf '__B64'; printf '_END__'`;
 }
 
 const BEGIN = "__B64_BEGIN__";
