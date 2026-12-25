@@ -12,10 +12,17 @@ describe("restoreTarget", () => {
     expect(t.path).toBe("/mnt/tank/photos/holiday.jpg");
   });
 
-  // The bin appends .YYYYMMDD-HHMMSS to de-collide; the original name is the
+  // The bin appends .binned-<stamp> to de-collide; the original name is the
   // one without it, and that is what the person expects back.
-  it("strips the bin's timestamp suffix", () =>
-    expect(restoreTarget({ from: `${from}.20260825-120000`, bin }).name).toBe("holiday.jpg"));
+  it("strips the suffix the bin adds", () =>
+    expect(restoreTarget({ from: `${from}.binned-20260825-120000123`, bin }).name).toBe("holiday.jpg"));
+
+  // Earlier versions added a bare timestamp, which a real name can end in.
+  it("keeps a bare timestamp that is part of the name", () =>
+    expect(restoreTarget({ from: `${bin}/backup.20240101-120000`, bin }).name).toBe("backup.20240101-120000"));
+
+  it("strips a bare timestamp when told the bin put it there", () =>
+    expect(restoreTarget({ from: `${from}.20260825-120000`, bin, legacyStamp: true }).name).toBe("holiday.jpg"));
 
   it("restores an item from the bin's top level to the pool root", () =>
     expect(restoreTarget({ from: `${bin}/notes.txt`, bin }).path).toBe("/mnt/tank/notes.txt"));

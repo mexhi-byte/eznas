@@ -24,17 +24,25 @@ Two consequences worth knowing before you write code:
 
 ## Getting it running
 
+Node 22.15 or newer.
+
 ```sh
 npm install
-npm run dev:server     # the API, on :8080
-npm run dev:web        # the browser build, on :5173, proxying /api to :8080
+DATA_DIR=./data npm run dev:server   # the API, on :8080, restarting on change
+npm run dev:web                      # the browser build, on :5173, proxying /api to :8080
 ```
+
+`dev:server` runs the TypeScript sources directly. `DATA_DIR=./data` keeps the
+console's state in the checkout (it is in `.gitignore`); without it the
+default is `/opt/eznas/data`, which you probably cannot write to. Both
+`dev:server` and `npm start` read a `.env` file if there is one, so the same
+line can live there instead: see `.env.example`. The first start prints a
+generated admin password in the terminal.
 
 You do not need a TrueNAS box. `npm run mock` starts one that is not there,
 answering every method the console calls from fixtures; add it in the console
-as `ws://127.0.0.1:18443` with the API key `1-mock`. For a real one, set
-`SESSION_SECRET` to anything; without it one is generated and kept beside the
-data file.
+as `ws://127.0.0.1:18443` with the API key `1-mock`. Leave `SESSION_SECRET`
+unset: one is generated and kept beside the data file.
 
 ## Before you open a pull request
 
@@ -49,6 +57,9 @@ npm run e2e           # the browser, against the mock; needs `npx playwright ins
 ```
 
 CI runs exactly these. Running them first saves a round trip.
+
+`test/install-script.test.ts` runs `install.sh` itself against a stand-in
+`docker`; a change to the installer comes with a test there.
 
 ## Tests
 
@@ -111,4 +122,4 @@ you installed EzNAS. A surprising amount turns on that: drives in a VM report
 0°C, and apps deployed through TrueNAS's "Custom App" button carry no catalog
 metadata at all — both have looked like bugs in this console before.
 
-Security issues go through the Security tab instead. See `SECURITY.md`.
+Security issues are reported privately instead. See `SECURITY.md`.

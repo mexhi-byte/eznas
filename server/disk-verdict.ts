@@ -23,13 +23,20 @@ export interface ZfsFacts {
   writeErrors: number;
   checksumErrors: number;
   selfHealed: number;
+  /** Which part of the pool it is in: data, cache, log, spare, … */
+  role?: string;
 }
+
+/** What kind of device it is, as far as temperature goes. */
+export type DriveKind = "HDD" | "SSD" | "NVME";
 
 export interface VerdictInput {
   zfs: ZfsFacts | null;
   /** null when the device reports no usable reading — see temperatureOf. */
   tempC: number | null;
   failedTests: number;
+  /** Decides which temperatures are worth a word. Spinning-disk limits when absent. */
+  kind?: DriveKind;
 }
 
 export interface Verdict {
@@ -37,10 +44,44 @@ export interface Verdict {
   reasons: string[];
 }
 
-/** Warm enough to mention. */
+/** Warm enough to mention, for a spinning disk. */
 export const TEMP_WARN_C = 42;
-/** Hot enough to be the headline. */
+/** Hot enough to be the headline, for a spinning disk. */
 export const TEMP_BAD_C = 50;
+
+/**
+ * The temperatures that matter, by kind of drive.
+ *
+ * One pair of limits for everything coloured every NVMe drive red: a spinning
+ * disk at 50°C is being cooked, while an NVMe controller idles at 45–60°C and
+ * is specified to 70 or more. SATA SSDs sit between the two.
+ */
+export const TEMP_LIMITS: Record<DriveKind, { warn: number; bad: number }> = {
+  HDD: { warn: TEMP_WARN_C, bad: TEMP_BAD_C },
+  SSD: { warn: 55, bad: 65 },
+  NVME: { warn: 65, bad: 75 },
+};
+
+/** HDD, SSD or NVMe, from what disk.details says and the device's name. */
+export function driveKindOf(name: string, type?: string | null): DriveKind {
+  if (/^nvme/i.test(name)) return "NVME";
+  return String(type ?? "").toUpperCase() === "SSD" ? "SSD" : "HDD";
+}
+
+/**
+ * The states of a hot spare that mean it is doing its job.
+ *
+ * A spare is not ONLINE while it waits; ZFS calls it AVAIL, and INUSE once it
+ * has stepped in for a failed member. Neither is a fault of the spare.
+ */
+const SPARE_FINE = new Set(["AVAIL", "INUSE", "ONLINE"]);
+
+/** Whether ZFS's word for a member means something is wrong with it. */
+export function memberNeedsAttention(status: string | null | undefined, role?: string): boolean {
+  if (!status || status === "ONLINE") return false;
+  if (role === "spare" && SPARE_FINE.has(status)) return false;
+  return true;
+}
 
 /**
  * A drive that cannot answer reports 0, not null.
@@ -100,13 +141,15 @@ const bytesish = (n: number | undefined): string => {
  */
 export function diskVerdict(input: VerdictInput): Verdict {
   const { zfs, tempC, failedTests } = input;
+  const limits = TEMP_LIMITS[input.kind ?? "HDD"];
+  const waiting = zfs?.role === "spare" && zfs.status === "AVAIL";
   const reasons: string[] = [];
   let level: HealthLevel = "ok";
   const worse = (l: "warn" | "bad") => {
     if (l === "bad" || level === "ok") level = l;
   };
 
-  if (zfs && zfs.status && zfs.status !== "ONLINE") {
+  if (zfs && memberNeedsAttention(zfs.status, zfs.role)) {
     worse("bad");
     reasons.push(`ZFS reports this device as ${zfs.status} in ${zfs.pool}.`);
   }
@@ -126,10 +169,10 @@ export function diskVerdict(input: VerdictInput): Verdict {
 
   // No reading says nothing either way. It must not read as a cold, healthy
   // drive, and it must not invent a problem that nobody reported.
-  if (tempC !== null && tempC >= TEMP_BAD_C) {
+  if (tempC !== null && tempC >= limits.bad) {
     worse("bad");
     reasons.push(`Running at ${tempC}°C.`);
-  } else if (tempC !== null && tempC >= TEMP_WARN_C) {
+  } else if (tempC !== null && tempC >= limits.warn) {
     worse("warn");
     reasons.push(`Running warm at ${tempC}°C.`);
   }
@@ -141,9 +184,11 @@ export function diskVerdict(input: VerdictInput): Verdict {
 
   if (level === "ok") {
     reasons.unshift(
-      zfs
-        ? "ZFS reports no read, write or checksum errors on this device."
-        : "Nothing is reporting a problem with this device.",
+      waiting
+        ? `Standing by as a hot spare for ${zfs.pool}.`
+        : zfs
+          ? "ZFS reports no read, write or checksum errors on this device."
+          : "Nothing is reporting a problem with this device.",
     );
   }
 

@@ -3,7 +3,7 @@ import { bytes, useResource } from "./api";
 import { Empty, ErrorBanner, Loading } from "./components";
 import { DiskHealthModal } from "./disk-health";
 import { ReplaceDiskWizard } from "./replace-disk";
-import { JobProgress } from "./ui";
+import { useJobs } from "./confirm-extras";
 import type { PoolSummary } from "./storage";
 
 interface Disk {
@@ -32,10 +32,15 @@ interface Disk {
  */
 export function DriveMapPage() {
   const { data: pools, error, loading } = useResource<PoolSummary[]>("/api/pools", 30_000);
-  const { data: disks } = useResource<Disk[]>("/api/disks", 30_000);
+  const { data: disks, error: disksError } = useResource<Disk[]>("/api/disks", 30_000);
   const [inspecting, setInspecting] = useState<string | null>(null);
   const [replacingIn, setReplacingIn] = useState<string | null>(null);
-  const [jobs, setJobs] = useState<Array<{ id: number; label: string }>>([]);
+  const { add: addJob, tray } = useJobs();
+  // Whether the list of physical drives has arrived. Until it has, a pool
+  // member with no details is "not known yet", not "missing": the two requests
+  // are separate, and a slow or failed /api/disks used to paint every drive in
+  // every pool red.
+  const known = disks !== null && disks !== undefined;
 
   const byName = new Map((disks ?? []).map((d) => [d.name, d]));
   const claimed = new Set(
@@ -65,6 +70,12 @@ export function DriveMapPage() {
       </div>
 
       {error && <ErrorBanner>{error}</ErrorBanner>}
+      {disksError && !known && (
+        <ErrorBanner>
+          The pools loaded but the list of drives did not ({disksError}), so sizes, temperatures and health are not
+          shown below. The drives are not missing.
+        </ErrorBanner>
+      )}
       {loading && !pools && <Loading rows={3} />}
 
       {pools?.map((pool) => {
@@ -87,7 +98,7 @@ export function DriveMapPage() {
             {!pool.healthy && (
               <div className="degraded-banner">
                 <div>
-                  <b>This pool has a failed drive</b>
+                  <b>This pool is {pool.status.toLowerCase()}</b>
                   <span>Replacing it is a guided, three-step job.</span>
                 </div>
                 <button className="btn primary" onClick={() => setReplacingIn(pool.name)}>
@@ -104,6 +115,7 @@ export function DriveMapPage() {
                   hint={explainVdev(v.type, v.disks.length)}
                   disks={v.disks.map((d) => ({ ...byName.get(d.disk), name: d.disk, status: d.status }))}
                   onPick={setInspecting}
+                  known={known}
                 />
               ))}
               {!!pool.cache.length && (
@@ -112,6 +124,7 @@ export function DriveMapPage() {
                   hint="Read cache. Losing it costs speed, never data."
                   disks={pool.cache.map((n) => ({ ...byName.get(n), name: n }))}
                   onPick={setInspecting}
+                  known={known}
                 />
               )}
               {!!pool.log.length && (
@@ -120,6 +133,7 @@ export function DriveMapPage() {
                   hint="Write log for synchronous writes."
                   disks={pool.log.map((n) => ({ ...byName.get(n), name: n }))}
                   onPick={setInspecting}
+                  known={known}
                 />
               )}
               {!!pool.spare.length && (
@@ -128,6 +142,7 @@ export function DriveMapPage() {
                   hint="Idle, ready to take over from a failed drive."
                   disks={pool.spare.map((n) => ({ ...byName.get(n), name: n }))}
                   onPick={setInspecting}
+                  known={known}
                 />
               )}
               {!pool.vdevs.length && <Empty>The NAS did not report a layout for this pool.</Empty>}
@@ -150,6 +165,7 @@ export function DriveMapPage() {
               hint="TrueNAS lives here. Your files do not."
               disks={system}
               onPick={setInspecting}
+              known={known}
             />
           </div>
         </section>
@@ -169,6 +185,7 @@ export function DriveMapPage() {
               hint="Available to build a new pool or extend an existing one."
               disks={spare}
               onPick={setInspecting}
+              known={known}
             />
           ) : (
             <Empty>Every attached drive is in use.</Empty>
@@ -193,26 +210,9 @@ export function DriveMapPage() {
 
       {inspecting && <DiskHealthModal name={inspecting} onClose={() => setInspecting(null)} />}
 
-      {replacingIn && (
-        <ReplaceDiskWizard
-          pool={replacingIn}
-          onClose={() => setReplacingIn(null)}
-          onJob={(id, label) => setJobs((j) => [...j, { id, label }])}
-        />
-      )}
+      {replacingIn && <ReplaceDiskWizard pool={replacingIn} onClose={() => setReplacingIn(null)} onJob={addJob} />}
 
-      {!!jobs.length && (
-        <div className="job-tray">
-          {jobs.map((j) => (
-            <JobProgress
-              key={j.id}
-              jobId={j.id}
-              label={j.label}
-              onDone={() => setTimeout(() => setJobs((all) => all.filter((x) => x.id !== j.id)), 8000)}
-            />
-          ))}
-        </div>
-      )}
+      {tray}
     </>
   );
 }
@@ -236,11 +236,13 @@ function VdevGroup({
   hint,
   disks,
   onPick,
+  known,
 }: {
   label: string;
   hint: string;
   disks: Tile[];
   onPick: (name: string) => void;
+  known: boolean;
 }) {
   return (
     <div className="vdev">
@@ -250,17 +252,19 @@ function VdevGroup({
       </div>
       <div className="drive-row">
         {disks.map((d) => (
-          <DriveTile key={d.name} disk={d} onPick={onPick} />
+          <DriveTile key={d.name} disk={d} onPick={onPick} known={known} />
         ))}
       </div>
     </div>
   );
 }
 
-function DriveTile({ disk, onPick }: { disk: Tile; onPick: (name: string) => void }) {
+function DriveTile({ disk, onPick, known }: { disk: Tile; onPick: (name: string) => void; known: boolean }) {
   // A drive listed in the pool layout but absent from disk.details is one the
-  // NAS can no longer see — exactly the case worth shouting about.
-  const missing = disk.size === undefined;
+  // NAS can no longer see — exactly the case worth shouting about. But only
+  // once disk.details has actually answered.
+  const pending = !known && disk.size === undefined;
+  const missing = known && disk.size === undefined;
   /*
    * The verdict decides the colour, not the vdev status.
    *
@@ -269,10 +273,24 @@ function DriveTile({ disk, onPick }: { disk: Tile; onPick: (name: string) => voi
    * same verdict the health dialog shows, computed by the same function, so a
    * drive cannot be green here and amber once it is opened.
    */
-  const state = missing ? "bad" : disk.health ? disk.health.level : disk.inUse === false ? "mute" : "ok";
+  const state = pending
+    ? "mute"
+    : missing
+      ? "bad"
+      : disk.health
+        ? disk.health.level
+        : disk.inUse === false
+          ? "mute"
+          : "ok";
 
   const temp = disk.tempC != null ? `${disk.tempC}°C` : null;
-  const status = disk.status && disk.status !== "ONLINE" ? disk.status.toLowerCase() : null;
+  // A hot spare waiting its turn is AVAIL, which is its healthy state.
+  const status =
+    disk.status && disk.status !== "ONLINE"
+      ? disk.status === "AVAIL"
+        ? "standing by"
+        : disk.status.toLowerCase()
+      : null;
 
   // The reasons behind the verdict, on the hover, so the colour never has to be
   // taken on trust.
@@ -288,12 +306,14 @@ function DriveTile({ disk, onPick }: { disk: Tile; onPick: (name: string) => voi
     <button className={`drive ${state}`} onClick={() => onPick(disk.name)} title={title}>
       <span className="drive-top">
         <span className="drive-glyph">{disk.type === "SSD" ? "▪" : "◍"}</span>
-        {!missing && <i className={`health-dot ${state}`} aria-hidden="true" />}
+        {!missing && !pending && <i className={`health-dot ${state}`} aria-hidden="true" />}
       </span>
       <span className="drive-name mono">{disk.name}</span>
-      <span className="drive-size">{missing ? "missing" : bytes(disk.size)}</span>
+      <span className="drive-size">{pending ? "…" : missing ? "missing" : bytes(disk.size)}</span>
       <span className="drive-foot">
-        {missing ? (
+        {pending ? (
+          "details not loaded"
+        ) : missing ? (
           "not detected"
         ) : (
           <>

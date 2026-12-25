@@ -84,7 +84,7 @@ describe("the file routes, for a scoped viewer", () => {
   beforeAll(async () => {
     const dir = mkdtempSync(join(tmpdir(), "eznas-scopes-"));
     process.env.DATA_FILE = join(dir, "connections.json");
-    process.env.SESSION_SECRET = "scopes-test";
+    process.env.SESSION_SECRET = "scopes-test-scopes-test";
     vi.resetModules();
     const store = await import("../server/store.js");
     store.add({ name: "test", url: "wss://127.0.0.1:1/api/current", apiKey: "1-x" });

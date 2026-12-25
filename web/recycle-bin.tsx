@@ -14,11 +14,11 @@ interface BinEntry {
 }
 
 /**
- * What has been deleted from this pool, and how to undo it.
+ * What has been deleted from this dataset, and how to undo it.
  *
- * The bin lives at the root of the pool the item came from, because moving a
- * file between pools copies every byte of it — a bin somewhere else would make
- * deleting a large file take minutes and briefly need the space twice.
+ * The bin lives at the root of the dataset the item came from, because moving
+ * a file between datasets copies every byte of it — a bin somewhere else would
+ * make deleting a large file take minutes and briefly need the space twice.
  */
 export function RecycleBin({ path, onClose, onChanged }: { path: string; onClose: () => void; onChanged: () => void }) {
   const { data, error, loading, reload } = useResource<{ bin: string | null; entries: BinEntry[] }>(
@@ -30,6 +30,8 @@ export function RecycleBin({ path, onClose, onChanged }: { path: string; onClose
   const [emptying, setEmptying] = useState(false);
   const [confirmText, setConfirmText] = useState("");
   const [restoring, setRestoring] = useState<BinEntry | null>(null);
+  // Where the last item actually went, when that is not where it was sent.
+  const [landed, setLanded] = useState<string | null>(null);
 
   const total = (data?.entries ?? []).reduce((s, e) => s + (e.size ?? 0), 0);
 
@@ -37,7 +39,14 @@ export function RecycleBin({ path, onClose, onChanged }: { path: string; onClose
     setBusy(entry.path);
     setFailed(null);
     try {
-      await put("/api/files/recycle", { path: entry.path, ...where });
+      setLanded(null);
+      const result = await put<{ path: string; movedAside: boolean }>("/api/files/recycle", {
+        path: entry.path,
+        ...where,
+      });
+      // The name was taken, so it went beside what is there. Said here,
+      // because otherwise the file to look for is not the one expected.
+      if (result?.movedAside) setLanded(result.path);
       setRestoring(null);
       await reload();
       onChanged();
@@ -68,7 +77,7 @@ export function RecycleBin({ path, onClose, onChanged }: { path: string; onClose
     <Modal
       title="Recycle bin"
       subtitle={
-        data?.bin ? `${data.bin} · ${bytes(total)} still taking up space` : "Nothing deleted from this pool yet."
+        data?.bin ? `${data.bin} · ${bytes(total)} still taking up space` : "Nothing deleted from this dataset yet."
       }
       onClose={onClose}
       wide
@@ -92,6 +101,11 @@ export function RecycleBin({ path, onClose, onChanged }: { path: string; onClose
     >
       {error && <ErrorBanner>{error}</ErrorBanner>}
       {failed && <ErrorBanner>{failed}</ErrorBanner>}
+      {landed && (
+        <p className="modal-text" role="status">
+          Something with that name was already there, so it was put back as <strong className="mono">{landed}</strong>.
+        </p>
+      )}
       {loading && !data && <Loading rows={3} />}
 
       {data && !data.entries.length && (
@@ -139,7 +153,7 @@ export function RecycleBin({ path, onClose, onChanged }: { path: string; onClose
       )}
 
       <p className="modal-text">
-        Items in the bin still use the pool's space. Emptying it is the only step here that cannot be undone.
+        Items in the bin still use the dataset's space. Emptying it is the only step here that cannot be undone.
       </p>
 
       {restoring && (
@@ -280,7 +294,7 @@ function RestoreTo({
             </p>
           )}
           <p className="modal-text">
-            The folder has to exist already. It keeps the name <strong className="mono">{originalName}</strong>.
+            The folder is made if it is not there. It keeps the name <strong className="mono">{originalName}</strong>.
           </p>
         </Field>
       )}

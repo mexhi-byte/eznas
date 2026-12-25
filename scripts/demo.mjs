@@ -19,7 +19,7 @@ const mock = spawn("node", ["--experimental-strip-types", "mock/truenas-mock.ts"
   stdio: "inherit",
   env: { ...process.env, MOCK_PORT: MOCK },
 });
-const console_ = spawn("node", ["dist/server/index.js"], {
+const served = spawn("node", ["dist/server/index.js"], {
   stdio: "inherit",
   env: {
     ...process.env,
@@ -36,7 +36,7 @@ const console_ = spawn("node", ["dist/server/index.js"], {
 });
 const stop = () => {
   mock.kill();
-  console_.kill();
+  served.kill();
   process.exit(0);
 };
 process.on("SIGINT", stop);

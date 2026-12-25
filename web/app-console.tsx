@@ -78,7 +78,15 @@ export function AppConsoleModal({ app, mode, onClose }: { app: string; mode: "lo
   );
 }
 
-function ConsoleTerminal({ app, mode, container }: { app: string; mode: "logs" | "exec"; container: string }) {
+type ConsoleProps = { app: string; mode: "logs" | "exec"; container: string };
+
+/** A new session is a new component: the key changes and everything below starts over. */
+function ConsoleTerminal(props: ConsoleProps) {
+  const [session, setSession] = useState(0);
+  return <ConsoleSession key={session} {...props} reconnect={() => setSession((n) => n + 1)} />;
+}
+
+function ConsoleSession({ app, mode, container, reconnect }: ConsoleProps & { reconnect: () => void }) {
   const host = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<"connecting" | "open" | "closed">("connecting");
 
@@ -109,6 +117,10 @@ function ConsoleTerminal({ app, mode, container }: { app: string; mode: "logs" |
 
     ws.onopen = () => {
       setStatus("open");
+      // Its size, said once at the start. xterm only reports a change, so a
+      // window that was never resized left the shell at 80×24 and anything
+      // full-screen — top, an editor — drew into a corner of the page.
+      ws.send(JSON.stringify({ resize: { cols: term.cols, rows: term.rows } }));
       if (mode === "exec") term.focus();
     };
     ws.onmessage = (ev) => term.write(ev.data);
@@ -135,6 +147,11 @@ function ConsoleTerminal({ app, mode, container }: { app: string; mode: "logs" |
     <div className="app-console">
       <div className="app-console-bar">
         <span className="mono">{container.slice(0, 12)}</span>
+        {status === "closed" && (
+          <button className="btn" onClick={reconnect}>
+            Reconnect
+          </button>
+        )}
         <span className={`pill ${status === "open" ? "ok" : status === "connecting" ? "warn" : "mute"}`}>
           <i className={`dot ${status === "open" ? "live" : ""}`} />
           {status}

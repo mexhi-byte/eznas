@@ -7,9 +7,23 @@ import * as exec from "../nas-exec.js";
 import { uploadTo } from "../upload.js";
 import { searchFiles } from "../search.js";
 import { bodyOf, confirmed, json, optStr, str, underMnt } from "../http.js";
-import { levelToPerms, type AclEntry, type AclResult } from "../acl.js";
-import { restoreTarget } from "../restore-target.js";
-import { inScope, requireInScope, scopeOf, searchRoots, visibleEntries } from "../scopes.js";
+import { guardRecursive, levelToPerms, type AclEntry, type AclResult } from "../acl.js";
+import { hasBinSuffix, hasLegacyStamp, restoreTarget, withoutStamp } from "../restore-target.js";
+import { binForFolder, binHolding, deleteTarget, olderBinFolders } from "../recycle-bin.js";
+import {
+  inScope,
+  isOffLimits,
+  looksLikeConsoleData,
+  requireAllowed,
+  requireInScope,
+  requireNotConsoleData,
+  scopeOf,
+  searchRoots,
+  tidyPath,
+  visibleEntries,
+} from "../scopes.js";
+import { HttpError } from "../http.js";
+import { randomBytes } from "node:crypto";
 import type { Account } from "../accounts.js";
 
 /**
@@ -39,17 +53,28 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
   // for a viewer nobody has restricted. Every read below that names a path
   // checks it against this, and writes never get here from a scoped account.
   const scope = scopeOf(ctx.me);
+  // The routes that only read answer a read and nothing else: answered
+  // whatever the method, a write sent to one of them came back looking done.
+  const reading = method === "GET" || method === "HEAD";
 
-  if (path === "/api/files") {
+  if (path === "/api/files" && reading) {
     // Confined to /mnt: everything a storage console has business showing is
     // under it, and letting the path float free would turn a read-only browser
     // into a way to page through /etc.
-    const target = underMnt(url.searchParams.get("path") || "/mnt");
+    const target = tidyPath(underMnt(url.searchParams.get("path") || "/mnt"));
+    const viewer = ctx.me.role !== "admin";
+    requireAllowed(ctx.me, target);
     if (scope.length) {
       // Refused before the NAS is asked anything, and — inside a scope — on
       // the folder a symlink really leads to rather than on its name.
       visibleEntries(scope, target, []);
-      if (inScope(scope, target)) requireInScope(scope, await realPath(nas, target));
+    }
+    if (viewer && target !== "/mnt") {
+      // Where it really is, for every viewer: a link into the apps' folder or
+      // the console's own is refused by where it goes, not by what it is called.
+      const real = await realPath(nas, target);
+      requireAllowed(ctx.me, real);
+      if (scope.length && inScope(scope, target)) requireInScope(scope, real);
     }
     const [entries, space] = await Promise.all([
       nas.call<Array<Record<string, unknown>>>("filesystem.listdir", [target]),
@@ -64,6 +89,13 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
         }))
         .catch(() => null),
     ]);
+    // The console's own data folder, recognised by what is in it. Its location
+    // is not always known; its contents are unmistakable.
+    requireNotConsoleData(
+      ctx.me,
+      entries.map((e) => e.name),
+    );
+    const shown = viewer ? await withoutConsoleFolders(nas, entries) : entries;
     json(res, 200, {
       path: target,
       parent: target === "/mnt" ? null : target.split("/").slice(0, -1).join("/") || "/mnt",
@@ -72,7 +104,7 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
       // browser should not offer drag-and-drop at all rather than let every
       // drop fail.
       canMove: !!store.sudoPasswordFor(store.get(url.searchParams.get("c"))!),
-      entries: visibleEntries(scope, target, entries)
+      entries: visibleEntries(scope, target, shown)
         .map((e) => ({
           name: e.name,
           path: e.path,
@@ -105,11 +137,12 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
    * media is cached locally and served with ranges so seeking works, while
    * images and documents stream straight through.
    */
-  if (path === "/api/files/content" || path === "/api/files/download") {
+  if ((path === "/api/files/content" || path === "/api/files/download") && reading) {
     const raw = url.searchParams.get("path");
     if (!raw) throw new Error("Which file?");
-    const target = underMnt(raw);
+    const target = tidyPath(underMnt(raw));
     requireInScope(scope, target);
+    requireAllowed(ctx.me, target);
 
     const conn = store.get(url.searchParams.get("c"));
     if (!conn) throw new Error("No TrueNAS server is configured.");
@@ -123,12 +156,25 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
       throw new Error("That file resolves to somewhere outside /mnt.");
     }
     requireInScope(scope, real);
+    requireAllowed(ctx.me, real);
+    if (ctx.me.role !== "admin") {
+      // And not out of the console's data folder under some other name — its
+      // preview cache, a copy of the key somebody made. One listing of the
+      // folder the file is really in settles it.
+      const siblings = await nas
+        .call<Array<Record<string, unknown>>>("filesystem.listdir", [posix.dirname(real)])
+        .catch(() => [] as Array<Record<string, unknown>>);
+      requireNotConsoleData(
+        ctx.me,
+        siblings.map((e) => e.name),
+      );
+    }
     const size = Number(stat.size ?? 0);
     const kind = files.kindOf(target);
     const wantsDownload = path === "/api/files/download";
 
     if (!wantsDownload && (kind === "video" || kind === "audio")) {
-      await files.streamMedia(nas, conn, target, size, req.headers.range, res);
+      await files.streamMedia(nas, conn, target, size, req.headers.range, res, String(stat.mtime ?? ""));
       return true;
     }
 
@@ -143,6 +189,7 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
   }
 
   if (path === "/api/files/cache") {
+    if (ctx.me.role !== "admin") throw new HttpError("That is an administrator's.", 403);
     if (method === "GET") {
       json(res, 200, files.cacheStats());
       return true;
@@ -166,8 +213,16 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
    */
   if (path === "/api/files/permissions") {
     if (method === "GET") {
-      const target = underMnt(url.searchParams.get("path") || "/mnt");
+      const target = tidyPath(underMnt(url.searchParams.get("path") || "/mnt"));
       requireInScope(scope, target);
+      requireAllowed(ctx.me, target);
+      if (ctx.me.role !== "admin") {
+        // On where it really is. The owner and ACL returned are the link
+        // target's, so the check has to be on the target too.
+        const real = await realPath(nas, target);
+        requireInScope(scope, real);
+        requireAllowed(ctx.me, real);
+      }
       const [acl, stat, users, groups] = await Promise.all([
         nas.call<AclResult>("filesystem.getacl", [target]),
         nas.call<Record<string, unknown>>("filesystem.stat", [target]),
@@ -185,7 +240,9 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
         entries: (acl.acl ?? []).map((e) => ({
           tag: e.tag,
           id: e.id,
-          who: e.who ?? null,
+          // The NAS names nobody here: a named entry comes with its number
+          // and a null. The names are in the lists fetched alongside.
+          who: e.who ?? nameOfEntry(e.tag, e.id, users, groups),
           isDefault: e.default === true,
           perms: { read: !!e.perms?.READ, write: !!e.perms?.WRITE, execute: !!e.perms?.EXECUTE },
         })),
@@ -197,7 +254,10 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
 
     if (method === "PUT") {
       const b = await bodyOf(req);
-      const target = underMnt(str(b, "path"));
+      const target = tidyPath(underMnt(str(b, "path")));
+      // Before anything is asked of the NAS: a recursive rewrite has to name
+      // the folder back, and the top of a pool needs saying twice.
+      guardRecursive(b, target);
       const conn = store.get(url.searchParams.get("c"));
       if (!conn) throw new Error("No TrueNAS server is configured.");
 
@@ -297,27 +357,57 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
    *
    * Per dataset rather than one global bin, because a move between datasets is
    * a copy of every byte: binning a 40 GB video has to be instant, and it has
-   * to stay on the pool whose space it is already using.
+   * to stay on the dataset whose space it is already using. (It was per pool
+   * for a while, which is the same mistake one level up: see recycle-bin.ts.)
    */
+  /**
+   * How a delete or a move that is still running is getting on.
+   *
+   * Asked for by the browser when the request that started it answered with
+   * `pending` rather than a result.
+   */
+  if (path === "/api/files/ops" && method === "GET") {
+    if (ctx.me.role !== "admin") throw new HttpError("That is an administrator's.", 403);
+    const op = ops.get(url.searchParams.get("id") ?? "");
+    if (!op) throw new HttpError("That is no longer being tracked. Reload the folder to see where things are.", 404);
+    json(res, 200, viewOf(op));
+    return true;
+  }
+
   if (path === "/api/files/recycle") {
     const conn = store.get(url.searchParams.get("c"));
     if (!conn) throw new Error("No TrueNAS server is configured.");
 
     if (method === "GET") {
-      const bin = binFor(underMnt(url.searchParams.get("path") || "/mnt"));
+      const asked = tidyPath(underMnt(url.searchParams.get("path") || "/mnt"));
+      requireAllowed(ctx.me, asked);
+      // The same answer the folder listing gives: outside the account's
+      // folders is refused, not answered with an empty bin and its path.
+      if (scope.length) visibleEntries(scope, asked, []);
+      const mounts = await datasetMounts(nas);
+      const bin = binForFolder(asked, mounts);
       if (!bin) {
         json(res, 200, { bin: null, entries: [] });
         return true;
       }
-      const entries = await nas
-        .call<Array<Record<string, unknown>>>("filesystem.listdir", [bin])
-        .catch(() => [] as Array<Record<string, unknown>>);
-      const contents = await binContents(nas, bin, bin, entries);
+      const contents: Array<Record<string, unknown>> = [];
+      // The dataset's own bin, then what an earlier version left for it in
+      // the bins above. Each is read relative to the bin it is actually in.
+      for (const folder of [bin, ...olderBinFolders(bin, mounts)]) {
+        const entries = await nas
+          .call<Array<Record<string, unknown>>>("filesystem.listdir", [folder])
+          .catch(() => [] as Array<Record<string, unknown>>);
+        contents.push(...(await binContents(nas, binHolding(folder)!, folder, entries)));
+      }
+      const viewer = ctx.me.role !== "admin";
       json(res, 200, {
         bin,
-        // A bin is per pool, so it holds what everybody deleted. A scoped
-        // account sees what came out of its own folders.
-        entries: contents.filter((e) => inScope(scope, String(e.original))),
+        // A bin is per dataset, so it holds what everybody deleted. A scoped
+        // account sees what came out of its own folders, and no viewer sees
+        // what came out of somewhere they could not have opened.
+        entries: contents.filter(
+          (e) => inScope(scope, String(e.original)) && !(viewer && isOffLimits(String(e.original))),
+        ),
       });
       return true;
     }
@@ -327,29 +417,24 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
       const b = await bodyOf(req);
       const items = Array.isArray(b.paths) ? (b.paths as unknown[]).map(String) : [];
       if (!items.length) throw new Error("Nothing to delete.");
+      if (items.length > MAX_BATCH) throw new Error(tooMany("deleted", items.length));
 
-      const binned: string[] = [];
-      const failed: Array<{ path: string; error: string }> = [];
+      const mounts = await datasetMounts(nas);
+      const steps: Step[] = [];
+      const refused: Failure[] = [];
       for (const raw of items) {
-        const from = exec.safePath(underMnt(raw));
-        const bin = binFor(from);
-        if (!bin) {
-          failed.push({ path: from, error: "A pool root cannot be deleted." });
-          continue;
-        }
-        if (from.includes("/.recycle/") || from.endsWith("/.recycle")) {
-          failed.push({ path: from, error: "That is already in the bin." });
-          continue;
-        }
-        const to = `${bin}${from.slice(bin.length - "/.recycle".length)}`;
+        let from = raw;
         try {
-          exec.orThrow(await exec.run(conn, exec.recycleCommand(from, to)), `Could not delete ${from}`);
-          binned.push(from);
+          from = exec.safePath(tidyPath(underMnt(raw)));
+          const { to } = deleteTarget(from, mounts);
+          steps.push({ path: from, command: exec.recycleCommand(from, to), what: `Could not delete ${from}` });
         } catch (e) {
-          failed.push({ path: from, error: e instanceof Error ? e.message : String(e) });
+          refused.push({ path: from, error: e instanceof Error ? e.message : String(e) });
         }
       }
-      json(res, 200, { binned, failed });
+      const op = begin(conn, steps, refused);
+      await settled(op);
+      json(res, 200, { binned: op.done, failed: op.failed, ...pendingOf(op) });
       return true;
     }
 
@@ -364,59 +449,54 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
      */
     if (method === "PUT") {
       const b = await bodyOf(req);
-      const from = exec.safePath(underMnt(str(b, "path")));
-      const bin = binFor(from);
+      const from = exec.safePath(tidyPath(underMnt(str(b, "path"))));
+      const bin = binHolding(from);
       if (!bin) throw new Error("That is not in a recycle bin.");
       const target = restoreTarget({
         from,
         bin,
         toDir: optStr(b, "toDir") ?? null,
         name: optStr(b, "name") ?? null,
+        legacyStamp: await stampedByBin(nas, from),
       });
       // Re-checked after resolution: the pieces were validated separately,
       // and it is the joined path that actually gets written.
       const to = exec.safePath(underMnt(target.path));
-      const result = await exec.run(conn, exec.recycleCommand(from, to));
-      exec.orThrow(result, `Could not restore ${from}`);
       /*
-       * Where it actually landed, which is not always where it was sent.
-       *
-       * The move script appends a timestamp rather than overwriting when
-       * something is already there, so reporting the requested path would
-       * name a file that may not be the one just written — and the browser
-       * would send the operator to the wrong place.
+       * Where it goes if the name has been taken since. Chosen here, so the
+       * answer can name the file that was actually written: the script used
+       * to pick a timestamp of its own and the route then looked for the
+       * requested name, found the file that was already there, and sent the
+       * person to it as if it were the one restored.
        */
-      const landed = await nas
-        .call("filesystem.stat", [to])
-        .then(() => to)
-        .catch(() => null);
-      json(res, 200, { ok: true, path: landed ?? to, movedAside: landed === null });
+      const aside = exec.safePath(asideName(to));
+      // Out of an older, pool-root bin this is a copy between datasets, so it
+      // is given the time a copy takes rather than half a minute.
+      const result = await exec.run(conn, exec.restoreCommand(from, to, aside), exec.LONG_TIMEOUT);
+      const movedAside = result.code === exec.MOVED_ASIDE;
+      if (!movedAside) exec.orThrow(result, `Could not restore ${from}`);
+      json(res, 200, { ok: true, path: movedAside ? aside : to, movedAside });
       return true;
     }
 
     // Empty: the one genuinely destructive operation, named to confirm.
     if (method === "DELETE") {
       const b = await bodyOf(req);
-      const bin = binFor(underMnt(str(b, "path")));
+      const mounts = await datasetMounts(nas);
+      const bin = binForFolder(tidyPath(underMnt(str(b, "path"))), mounts);
       if (!bin) throw new Error("There is no bin for that path.");
       confirmed(b, bin);
-      exec.orThrow(await exec.run(conn, exec.emptyBinCommand(bin)), "Could not empty the bin");
+      // What the listing showed from the bins above goes too: the person was
+      // told a number of items, and that number included these. One session
+      // for all of them; a folder that is not there is not an error.
+      const folders = [bin, ...olderBinFolders(bin, mounts)].map((f) => exec.safePath(f));
+      const results = await exec.runBatch(conn, folders.map(exec.emptyBinCommand));
+      results.forEach((r, i) => exec.orThrow(r, `Could not empty ${folders[i]}`));
       json(res, 200, { ok: true });
       return true;
     }
   }
 
-  /**
-   * Receiving a file.
-   *
-   * The body is the file itself, streamed straight through to the NAS — the
-   * multipart envelope is added on the far side, so nothing is buffered here
-   * and a file larger than this console's memory is not a special case.
-   *
-   * The folder and the name travel in the query rather than in a form,
-   * because reading a multipart form to find out where to send a multipart
-   * form means holding the whole upload first.
-   */
   /**
    * Searching for a file by name.
    *
@@ -424,18 +504,43 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
    * it is found and Stop actually stops. The console already speaks SSE for
    * the live figures on Home, so this is a pattern the front end has.
    */
-  if (path === "/api/files/search") {
-    const root = underMnt(url.searchParams.get("root") ?? "/mnt");
+  if (path === "/api/files/search" && reading) {
+    const asked = tidyPath(underMnt(url.searchParams.get("root") ?? "/mnt"));
     const query = (url.searchParams.get("q") ?? "").trim();
-    if (query.length < 2) {
+    // Counted in characters, not in the units a string is stored in, and one
+    // is enough when it is not a plain letter: a single 中 or £ is a whole word
+    // or a whole sign, where a single "a" matches nearly every file there is.
+    const letters = [...query];
+    if (letters.length < 2 && !(letters.length === 1 && query.codePointAt(0)! > 0x7f)) {
       json(res, 400, { error: "Search for at least two characters." });
       return true;
     }
     // Before the stream opens, so a refusal is a status and a sentence rather
     // than an event on a stream that then quietly falls back to walking.
     exec.safeArg(query, "That search");
-    exec.safePath(root);
-    const roots = searchRoots(scope, root);
+    exec.safePath(asked);
+    requireAllowed(ctx.me, asked);
+    const viewer = ctx.me.role !== "admin";
+    /*
+     * A viewer searches from where the folder really is.
+     *
+     * The scope check used to be on the name alone, and `find` given a link
+     * follows it: a link inside a viewer's folder, pointing anywhere, listed
+     * what it pointed at. Resolving first means the folder that is checked is
+     * the folder that is searched.
+     */
+    const roots: string[] = [];
+    for (const from of searchRoots(scope, asked)) {
+      if (!viewer || from === "/mnt") {
+        roots.push(from);
+        continue;
+      }
+      const real = await realPath(nas, from);
+      requireInScope(scope, real);
+      requireAllowed(ctx.me, real);
+      if (real !== "/mnt" && !real.startsWith("/mnt/")) throw new HttpError("That folder is outside /mnt.", 403);
+      roots.push(exec.safePath(real));
+    }
     const conn = store.get(url.searchParams.get("c"));
     if (!conn) throw new Error("No TrueNAS server is configured.");
 
@@ -450,37 +555,67 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
 
     const send = (event: string, data: unknown) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 
-    // A browser that navigated away is not owed the rest of the search, and
-    // writing to a closed response throws.
-    let stopped = false;
-    req.on("close", () => {
-      stopped = true;
-    });
+    // A browser that navigated away is not owed the rest of the search — and
+    // the `find` it started should not go on reading the pool for nobody.
+    const gone = new AbortController();
+    res.on("close", () => gone.abort());
+    const stopped = () => gone.signal.aborted;
 
     const limits = { maxResults: 500, maxMs: 60_000 };
+    const deadline = Date.now() + limits.maxMs;
     let count = 0;
+    let cut: "time" | "count" | null = null;
     try {
       // One search per folder the account may look in. For an unscoped
       // account that is the root it asked for and nothing changes.
       outer: for (const from of roots) {
-        for await (const hit of searchFiles(nas, conn, from, query, limits)) {
-          if (stopped || count >= limits.maxResults) break outer;
+        const left = deadline - Date.now();
+        if (left <= 0) {
+          cut = "time";
+          break;
+        }
+        const report: { cut?: "time" | "count" } = {};
+        const budget = { maxResults: limits.maxResults - count, maxMs: left };
+        for await (const hit of searchFiles(nas, conn, from, query, budget, report, gone.signal)) {
+          if (stopped()) break outer;
           // The bin holds what everybody deleted, whatever the search root.
           if (!inScope(scope, hit.path) || (scope.length && hit.path.includes("/.recycle/"))) continue;
+          if (viewer && isOffLimits(hit.path)) continue;
           send("hit", hit);
           count += 1;
+          if (count >= limits.maxResults) {
+            cut = "count";
+            break outer;
+          }
+        }
+        if (report.cut) {
+          cut = report.cut;
+          break;
         }
       }
-      if (!stopped) send("done", { count, truncated: count >= limits.maxResults });
+      // `cut` says why it stopped short, so the page can say "stopped after a
+      // minute" instead of showing a partial list as if it were all there is.
+      if (!stopped()) send("done", { count, truncated: cut !== null, cut });
     } catch (e) {
-      if (!stopped) send("failed", { error: e instanceof Error ? e.message : String(e) });
+      if (!stopped()) send("failed", { error: e instanceof Error ? e.message : String(e) });
     }
     res.end();
     return true;
   }
 
+  /**
+   * Receiving a file.
+   *
+   * The body is the file itself, streamed straight through to the NAS — the
+   * multipart envelope is added on the far side, so nothing is buffered here
+   * and a file larger than this console's memory is not a special case.
+   *
+   * The folder and the name travel in the query rather than in a form,
+   * because reading a multipart form to find out where to send a multipart
+   * form means holding the whole upload first.
+   */
   if (path === "/api/files/upload" && method === "POST") {
-    const dir = underMnt(url.searchParams.get("path") ?? "");
+    const dir = tidyPath(underMnt(url.searchParams.get("path") ?? ""));
     const name = url.searchParams.get("name") ?? "";
     const size = Number(req.headers["content-length"] ?? 0);
     if (!Number.isFinite(size) || size <= 0) {
@@ -500,8 +635,94 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
     }
     const conn = store.get(url.searchParams.get("c"));
     if (!conn) throw new Error("No TrueNAS server is configured.");
-    await uploadTo(nas, conn, target, req, size);
-    json(res, 200, { path: target });
+
+    // The folder and whatever already has the name, asked about together:
+    // two questions that do not depend on each other, and a round trip saved
+    // on every file.
+    const [folder, existing] = await Promise.all([
+      nas.call<Record<string, unknown>>("filesystem.stat", [dir]).catch(() => null),
+      nas.call<Record<string, unknown>>("filesystem.stat", [target]).catch(() => null),
+    ]);
+    if (!folder || String(folder.type) !== "DIRECTORY") {
+      json(res, 400, { error: "That folder is not there any more." });
+      return true;
+    }
+    /*
+     * Asked here, not only in the browser. The browser's check is against the
+     * listing it loaded when the page opened; a file that arrived since — from
+     * a share, from another tab — was replaced without a word. Replacing is
+     * still possible, and has to be said.
+     */
+    const overwrite = url.searchParams.get("overwrite") === "1";
+    if (existing && String(existing.type) !== "FILE") {
+      json(res, 409, { error: `There is already a folder called ${name} here.`, exists: true });
+      return true;
+    }
+    if (existing && !overwrite) {
+      json(res, 409, { error: `${name} is already here. Choose whether to replace it or keep both.`, exists: true });
+      return true;
+    }
+
+    /*
+     * Where the bytes go while they arrive.
+     *
+     * Onto the final name when nothing is there: a transfer that dies leaves
+     * a partial file, which is removed below when it can be. Onto a name of
+     * their own when something is: the file being replaced stays whole until
+     * its replacement has arrived whole, and is swapped in by a rename.
+     */
+    const canShell = !!store.sudoPasswordFor(conn);
+    if (existing && !canShell) {
+      json(res, 400, {
+        error:
+          `Replacing ${name} safely needs the NAS account's password, which is not saved for this server. ` +
+          "Add it under Settings → Servers, or keep both.",
+      });
+      return true;
+    }
+    const landing = existing ? exec.safePath(`${dir}/.${name}.uploading-${randomBytes(4).toString("hex")}`) : target;
+    try {
+      await uploadTo(nas, conn, landing, req, size);
+      if (landing !== target) {
+        exec.orThrow(
+          await exec.run(conn, exec.replaceCommand(landing, exec.safePath(target))),
+          `Could not replace ${name}`,
+        );
+      }
+    } catch (e) {
+      // What did not arrive whole does not stay. Without a shell there is no
+      // way to remove it — the API has no delete — so the message says so.
+      let left = !existing;
+      if (canShell) {
+        left = await exec
+          .run(conn, exec.removeFileCommand(exec.safePath(landing)))
+          .then((r) => r.code !== 0)
+          .catch(() => true);
+      }
+      const why = e instanceof Error ? e.message : String(e);
+      throw new HttpError(
+        left ? `${why} — a partial ${posix.basename(landing)} may have been left in ${dir}.` : why,
+        e instanceof HttpError ? e.status : 400,
+      );
+    }
+    /*
+     * Handed to whoever owns the folder. The NAS writes an upload as root, so
+     * a file put into somebody's share from here was one they could see and
+     * not change. Best effort: a file that arrived and kept the wrong owner
+     * has still arrived.
+     *
+     * Not when the folder is root's own: the file already is too, and the
+     * chown was a job started and waited for that changed nothing — most of
+     * the seconds a twelve-byte upload took.
+     */
+    const uid = Number(folder.uid);
+    const gid = Number(folder.gid);
+    if (Number.isInteger(uid) && Number.isInteger(gid) && (uid !== 0 || gid !== 0)) {
+      await nas
+        .runJob("filesystem.chown", [{ path: target, uid, gid, options: { recursive: false, traverse: false } }])
+        .catch(() => undefined);
+    }
+    json(res, 200, { path: target, replaced: !!existing });
     return true;
   }
 
@@ -549,61 +770,277 @@ export async function handleFileRoutes(ctx: FileRouteContext): Promise<boolean> 
 
   if (path === "/api/files/move" && method === "POST") {
     const b = await bodyOf(req);
-    const to = exec.safePath(underMnt(str(b, "to")));
+    const to = exec.safePath(tidyPath(underMnt(str(b, "to"))));
     const sources = Array.isArray(b.from) ? (b.from as unknown[]).map(String) : [];
     if (!sources.length) throw new Error("Nothing to move.");
-    if (sources.length > 100) throw new Error("Too many items in one move.");
+    if (sources.length > MAX_BATCH) throw new Error(tooMany("moved", sources.length));
 
     const conn = store.get(url.searchParams.get("c"));
     if (!conn) throw new Error("No TrueNAS server is configured.");
 
-    const moved: string[] = [];
-    const failed: Array<{ path: string; error: string }> = [];
+    const steps: Step[] = [];
+    const refused: Failure[] = [];
     for (const raw of sources) {
-      const from = exec.safePath(underMnt(raw));
+      let from = raw;
+      try {
+        from = exec.safePath(tidyPath(underMnt(raw)));
+      } catch (e) {
+        refused.push({ path: raw, error: e instanceof Error ? e.message : String(e) });
+        continue;
+      }
       const base = from.split("/").pop() ?? "";
       // A folder cannot be moved into itself or into its own child: mv would
       // either refuse or, for the second case, quietly build a loop.
       if (to === from || to.startsWith(`${from}/`)) {
-        failed.push({ path: from, error: "A folder cannot be moved inside itself." });
+        refused.push({ path: from, error: "A folder cannot be moved inside itself." });
         continue;
       }
       if (to === from.split("/").slice(0, -1).join("/")) {
-        failed.push({ path: from, error: "It is already there." });
+        refused.push({ path: from, error: "It is already there." });
         continue;
       }
-      try {
-        const result = await exec.run(conn, exec.moveCommand(from, `${to}/${base}`));
-        exec.orThrow(result, `Could not move ${base}`);
-        moved.push(from);
-      } catch (e) {
-        failed.push({ path: from, error: e instanceof Error ? e.message : String(e) });
-      }
+      steps.push({
+        path: from,
+        command: exec.moveCommand(from, `${to}/${base}`),
+        what: `Could not move ${base}`,
+        // Between datasets a move is a copy, and a copy that is cut short
+        // leaves what it had written so far.
+        partial: `${to}/${base}`,
+      });
     }
-    json(res, 200, { moved, failed });
+    const op = begin(conn, steps, refused);
+    await settled(op);
+    json(res, 200, { moved: op.done, failed: op.failed, ...pendingOf(op) });
     return true;
   }
 
   return false;
 }
 
-/**
- * The recycle bin belonging to a path, or null if it has none.
- *
- * One per pool, at its root. /mnt itself and a bare pool root have no bin —
- * there is nowhere above them to put one, and "delete the pool" is not a file
- * operation.
- */
+/** The user or group a named ACL entry is for, when it is one this console lists. */
+function nameOfEntry(
+  tag: string,
+  id: number,
+  users: Array<Record<string, unknown>>,
+  groups: Array<Record<string, unknown>>,
+): string | null {
+  if (tag === "USER") return (users.find((u) => u.uid === id)?.username as string | undefined) ?? null;
+  if (tag === "GROUP") return (groups.find((g) => g.gid === id)?.group as string | undefined) ?? null;
+  return null;
+}
+
 /** Where a path really is, once any symlink in it has been followed. */
 async function realPath(nas: TrueNas, path: string): Promise<string> {
   const stat = await nas.call<Record<string, unknown>>("filesystem.stat", [path]);
   return typeof stat.realpath === "string" ? posix.normalize(stat.realpath) : path;
 }
 
-function binFor(path: string): string | null {
-  const parts = path.split("/").filter(Boolean); // ["mnt", "tank", ...]
-  if (parts[0] !== "mnt" || parts.length < 3) return null;
-  return `/mnt/${parts[1]}/.recycle`;
+/**
+ * Where every dataset is mounted, which is what decides whose bin a path
+ * belongs to. Asked per request rather than remembered: datasets are created
+ * and destroyed from this same console, and a stale list would send a delete
+ * across filesystems — the thing the list exists to prevent.
+ *
+ * An empty list if the NAS will not say. The bin then falls back to the pool
+ * root, which is slower for a child dataset but never wrong.
+ */
+async function datasetMounts(nas: TrueNas): Promise<string[]> {
+  const rows = await nas
+    .call<Array<Record<string, unknown>>>("pool.dataset.query", [
+      [["type", "=", "FILESYSTEM"]],
+      { extra: { flat: true, retrieve_children: true, properties: ["mountpoint"] } },
+    ])
+    .catch(() => [] as Array<Record<string, unknown>>);
+  return rows.map((d) => d.mountpoint).filter((m): m is string => typeof m === "string");
+}
+
+/* ------------------------------------------------- deletes and moves, tracked */
+
+/** The most items one delete or one move may name. */
+const MAX_BATCH = 1000;
+const tooMany = (verb: string, n: number): string =>
+  `${n} items is more than can be ${verb} in one go (the limit is ${MAX_BATCH}). Select fewer, or ${verb === "deleted" ? "delete" : "move"} the folder they are in.`;
+
+/** How long a request waits before answering "still going" and leaving the browser to ask. */
+const ANSWER_WITHIN = 12_000;
+
+interface Failure {
+  path: string;
+  error: string;
+}
+
+interface Step {
+  path: string;
+  command: string;
+  /** The sentence for a failure that explained nothing itself. */
+  what: string;
+  /** Where a half-finished copy would be, if this is cut short. */
+  partial?: string;
+}
+
+/**
+ * One delete or move of several items.
+ *
+ * Each item used to be a shell session of its own, all inside the one HTTP
+ * request that asked for them: two hundred files took five minutes with
+ * nothing on screen, and behind a proxy the browser was told it had failed
+ * while the server went on deleting. And a move between datasets — a copy of
+ * every byte — was cut off after thirty seconds, half done.
+ *
+ * So the work is one session, it runs for as long as it needs, and it is not
+ * tied to the request. A request that is still waiting after a few seconds
+ * answers with what is finished so far and an id to ask about the rest.
+ */
+interface Op {
+  id: string;
+  total: number;
+  done: string[];
+  failed: Failure[];
+  finished: boolean;
+  promise: Promise<void>;
+}
+
+const ops = new Map<string, Op>();
+
+const viewOf = (op: Op) => ({
+  id: op.id,
+  total: op.total,
+  done: op.done,
+  failed: op.failed,
+  finished: op.finished,
+});
+
+/** What to add to an answer when the work is not over yet. */
+const pendingOf = (op: Op) => (op.finished ? {} : { pending: op.id, total: op.total });
+
+const settled = (op: Op): Promise<void> =>
+  Promise.race([
+    op.promise,
+    new Promise<void>((resolve) => {
+      setTimeout(resolve, ANSWER_WITHIN).unref();
+    }),
+  ]);
+
+/** Sessions are split so no one script outgrows what a shell argument can hold. */
+function sessionsOf(steps: Step[]): Step[][] {
+  const out: Step[][] = [];
+  let size = 0;
+  for (const step of steps) {
+    const cost = Buffer.byteLength(step.command) + 80;
+    if (!out.length || size + cost > exec.MAX_SCRIPT * 0.8) {
+      out.push([]);
+      size = 0;
+    }
+    out[out.length - 1]!.push(step);
+    size += cost;
+  }
+  return out;
+}
+
+function begin(conn: store.Connection, steps: Step[], refused: Failure[]): Op {
+  const op: Op = {
+    id: randomBytes(8).toString("hex"),
+    total: steps.length + refused.length,
+    done: [],
+    failed: [...refused],
+    finished: false,
+    promise: Promise.resolve(),
+  };
+  op.promise = (async () => {
+    for (const session of sessionsOf(steps)) {
+      const seen = new Set<number>();
+      const record = (i: number, result: exec.CommandResult) => {
+        if (seen.has(i)) return;
+        seen.add(i);
+        const step = session[i]!;
+        const error = exec.errorOf(result, step.what);
+        if (error === null) op.done.push(step.path);
+        else op.failed.push({ path: step.path, error });
+      };
+      try {
+        const results = await exec.runBatch(
+          conn,
+          session.map((s) => s.command),
+          {
+            onItem: (mark) => record(mark.index, mark),
+          },
+        );
+        results.forEach((r, i) => record(i, r));
+      } catch (e) {
+        // The session ended with items unaccounted for. The first of them may
+        // have been part-way through; say where to look rather than guess.
+        const why = e instanceof Error ? e.message : String(e);
+        let first = true;
+        session.forEach((step, i) => {
+          if (seen.has(i)) return;
+          const hint =
+            first && step.partial ? ` If it was being copied, a partial copy may be at ${step.partial}.` : "";
+          first = false;
+          op.failed.push({ path: step.path, error: `${why}${hint}` });
+        });
+      }
+    }
+  })().finally(() => {
+    op.finished = true;
+    // Kept long enough for a browser that was polling to hear the end.
+    setTimeout(() => ops.delete(op.id), 15 * 60_000).unref();
+  });
+  ops.set(op.id, op);
+  return op;
+}
+
+/* ---------------------------------------------------------------- the bin */
+
+/** "report.pdf" -> "report (restored 20261224-101500).pdf", for a name that was taken. */
+function asideName(path: string): string {
+  const cut = path.lastIndexOf("/");
+  const name = path.slice(cut + 1);
+  const dot = name.lastIndexOf(".");
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : "";
+  const at = exec.binnedSuffix().replace(".binned-", "");
+  return `${path.slice(0, cut + 1)}${stem} (restored ${at})${ext}`;
+}
+
+/**
+ * Whether a bare timestamp on a binned item's name was put there by the bin.
+ *
+ * Earlier versions de-collided with a suffix indistinguishable from a real
+ * name. The bin only ever added one when the plain name was already taken in
+ * the bin, so that is the test: the same name without it, beside it.
+ */
+async function stampedByBin(nas: TrueNas, item: string): Promise<boolean> {
+  if (hasBinSuffix(item) || !hasLegacyStamp(item)) return false;
+  return await nas
+    .call("filesystem.stat", [withoutStamp(item, true)])
+    .then(() => true)
+    .catch(() => false);
+}
+
+/**
+ * A listing without the console's own folder in it.
+ *
+ * Only a folder called "eznas" is looked into — that is the name the
+ * installer uses, and looking into every folder would make every listing as
+ * slow as the folder is wide. One under another name is still refused when it
+ * is opened; this only keeps the usual one from being offered.
+ */
+async function withoutConsoleFolders(
+  nas: TrueNas,
+  entries: Array<Record<string, unknown>>,
+): Promise<Array<Record<string, unknown>>> {
+  const out: Array<Record<string, unknown>> = [];
+  for (const e of entries) {
+    if (isOffLimits(String(e.path ?? ""))) continue;
+    if (e.type === "DIRECTORY" && String(e.name).toLowerCase() === "eznas") {
+      const inside = await nas
+        .call<Array<Record<string, unknown>>>("filesystem.listdir", [String(e.path)])
+        .catch(() => [] as Array<Record<string, unknown>>);
+      if (looksLikeConsoleData(inside.map((i) => i.name)) || inside.some((i) => i.name === "data")) continue;
+    }
+    out.push(e);
+  }
+  return out;
 }
 
 /**
@@ -622,9 +1059,12 @@ async function binContents(
   depth = 0,
 ): Promise<Array<Record<string, unknown>>> {
   const out: Array<Record<string, unknown>> = [];
+  const names = new Set(entries.map((e) => String(e.name)));
   for (const e of entries) {
     const full = String(e.path);
-    const original = `${bin.slice(0, -"/.recycle".length)}${full.slice(bin.length)}`.replace(/\.\d{8}-\d{6}$/, "");
+    // A bare timestamp is the bin's only if the plain name sits beside it.
+    const legacy = hasLegacyStamp(full) && names.has(withoutStamp(String(e.name), true));
+    const original = withoutStamp(`${bin.slice(0, -"/.recycle".length)}${full.slice(bin.length)}`, legacy);
     // A deleted folder is one item, not a tree to walk into: restoring it puts
     // the whole thing back. Only mirror directories are descended, and only so
     // far — a deep tree of them is still just structure.

@@ -23,7 +23,20 @@ const TRUST_PROXY = trustProxy(process.env.TRUST_PROXY);
 const wss = new WebSocketServer({ noServer: true });
 
 export function handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): boolean {
-  const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+  /*
+   * Parsed inside a try. `new URL` throws on a request line such as "//" or
+   * a Host header with a space in it, and this runs in an event handler: the
+   * throw was an uncaught exception, and one request from anybody who could
+   * reach the port — no session needed — ended the process.
+   */
+  let url: URL;
+  try {
+    url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+  } catch {
+    socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+    socket.destroy();
+    return true;
+  }
   if (url.pathname !== "/shell") return false;
 
   /*
@@ -58,6 +71,17 @@ export function handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer
     return true;
   }
   if (me.role !== "admin") {
+    socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+    socket.destroy();
+    return true;
+  }
+
+  /*
+   * And not on the password the installer generated. The HTTP API lets such
+   * an account do one thing — replace that password — but an upgrade is a GET
+   * and went round that gate, so "may only change it" came with a root shell.
+   */
+  if (me.mustChangePassword) {
     socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
     socket.destroy();
     return true;
@@ -124,13 +148,47 @@ async function bridge(
     if (client.readyState === WebSocket.OPEN) client.send(`\r\n\x1b[31m${text}\x1b[0m\r\n`);
   };
 
+  /*
+   * Listening for the browser going away from the first moment, not from the
+   * last line of this function.
+   *
+   * There are two awaits below before the NAS socket exists. A tab closed
+   * during either used to go unnoticed — the listener was attached after
+   * them — and the shell on the NAS was then opened for a browser that had
+   * left: a root session with nobody on the other end and nothing to close it.
+   */
+  let gone = false;
+  let nas: WebSocket | null = null;
+  const hangUp = () => {
+    gone = true;
+    nas?.close();
+  };
+  client.on("close", hangUp);
+  client.on("error", hangUp);
+
+  // The page reports its size the moment the socket opens, which is before the
+  // token has been fetched and the real handler below is listening. Unheard,
+  // that first size was lost and the shell started at 0×0.
+  let earlySize: { cols: number; rows: number } | null = null;
+  const early = (raw: unknown) => {
+    try {
+      const msg = JSON.parse(String(raw)) as { resize?: { cols: number; rows: number } };
+      if (msg.resize) earlySize = msg.resize;
+    } catch {
+      /* a keystroke before the shell exists has nowhere to go */
+    }
+  };
+  client.on("message", early);
+
   // The container has to belong to the app it was asked for. The id shape was
   // checked at the upgrade; this is the check that it is one of *this* app's,
   // so a valid-looking id for some other container is refused too.
   let command = "";
+  let appTarget: { mode: ConsoleMode; container: string; app: string } | null = null;
   if (wanted) {
     try {
       const mine = await containersOf(store.clientFor(conn), wanted.app);
+      if (gone) return;
       if (!mine.some((c) => c.id === wanted.container)) {
         say(
           `${wanted.app} has no container ${wanted.container.slice(0, 12)}. It may have been restarted; open this again.`,
@@ -139,6 +197,7 @@ async function bridge(
         return;
       }
       command = commandFor(wanted.mode, wanted.container);
+      appTarget = wanted;
     } catch (e) {
       say(e instanceof Error ? e.message : String(e));
       client.close();
@@ -156,8 +215,70 @@ async function bridge(
     return;
   }
 
+  if (gone) return;
+
+  /*
+   * Logs do not go through the shell endpoint at all.
+   *
+   * The NAS's shell endpoint ignores a free-form command: it starts a login
+   * shell, or `docker exec` for an app, and nothing else. Asked for
+   * `docker logs …` a real 25.04 simply opened a host shell. The NAS has its
+   * own log stream for this, a subscription on the ordinary API socket.
+   */
+  if (appTarget?.mode === "logs") {
+    const { app, container } = appTarget;
+    const feed = new WebSocket(conn.url, { rejectUnauthorized: false });
+    nas = feed;
+    verifyPinOnUpgrade(feed, conn.fingerprint, (seen) => {
+      say("The NAS certificate does not match the saved pin. Update the pin in Settings if it was renewed.");
+      console.error(`[shell] NAS certificate pin mismatch (saw ${seen.slice(0, 16)}…); refusing to follow the logs`);
+    });
+    feed.on("open", () =>
+      feed.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "auth.login_with_token", params: [token] })),
+    );
+    feed.on("message", (raw) => {
+      let msg: {
+        id?: number;
+        result?: unknown;
+        error?: { message?: string; data?: { reason?: string } };
+        method?: string;
+        params?: { fields?: { data?: unknown; timestamp?: unknown } };
+      };
+      try {
+        msg = JSON.parse(raw.toString());
+      } catch {
+        return;
+      }
+      if (msg.error || (msg.id === 1 && msg.result !== true)) {
+        say(`The NAS would not give the logs: ${msg.error?.data?.reason ?? msg.error?.message ?? "sign-in refused"}`);
+        client.close();
+        return;
+      }
+      if (msg.id === 1) {
+        const name = `app.container_log_follow:${JSON.stringify({ app_name: app, container_id: container, tail_lines: 200 })}`;
+        feed.send(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "core.subscribe", params: [name] }));
+        return;
+      }
+      const fields = msg.method === "collection_update" ? msg.params?.fields : undefined;
+      if (!fields || typeof fields.data !== "string" || client.readyState !== WebSocket.OPEN) return;
+      const stamp = typeof fields.timestamp === "string" ? `${fields.timestamp.slice(0, 19)} ` : "";
+      client.send(`${stamp}${fields.data.replace(/\r?\n$/, "")}\r\n`);
+    });
+    feed.on("error", (e) => {
+      say(`Log connection failed: ${e.message}`);
+      client.close();
+    });
+    feed.on("close", () => client.close());
+    return;
+  }
+
   const target = conn.url.replace(/\/api\/current$/, "/websocket/shell");
-  const nas = new WebSocket(target, { rejectUnauthorized: false });
+  nas = new WebSocket(target, { rejectUnauthorized: false });
+  const shell = nas;
+  // One decoder for the life of the session. Decoding each frame on its own
+  // turned a character that straddled two frames into two replacement marks —
+  // box-drawing in htop, any name that is not ASCII.
+  const decoder = new TextDecoder("utf-8");
   let ready = false;
   // Set when the pin is checked and rejected, so the subsequent "error" and
   // "close" events can be reported as the pin failure instead of noise.
@@ -165,6 +286,30 @@ async function bridge(
   // The handshake names the session; resizing needs it, and an empty id
   // resized nothing at all.
   let sessionId = "";
+  // A size the browser sent before the handshake finished. The terminal page
+  // reports its size as soon as it connects, which is usually sooner than the
+  // NAS has named the session; dropped, the shell stayed at 80×24 until the
+  // window was next resized.
+  let wantedSize: { cols: number; rows: number } | null = null;
+  // The NAS names the session before its shell has a terminal. A resize in
+  // that gap is accepted and changes nothing (a real 25.04 then reports 0×0),
+  // so the last size asked for is sent again once the shell first speaks.
+  let lastSize: { cols: number; rows: number } | null = null;
+  let spoke = false;
+  const resize = (size: { cols: number; rows: number }) => {
+    const cols = Math.floor(Number(size?.cols));
+    const rows = Math.floor(Number(size?.rows));
+    if (!(cols > 0 && cols <= 1000 && rows > 0 && rows <= 1000)) return;
+    if (!sessionId) {
+      wantedSize = { cols, rows };
+      return;
+    }
+    lastSize = { cols, rows };
+    void store
+      .clientFor(conn)
+      .call("core.resize_shell", [sessionId, cols, rows])
+      .catch((e: unknown) => console.error("[shell] resize:", e instanceof Error ? e.message : e));
+  };
 
   /*
    * Pin check, before the token leaves this process.
@@ -174,7 +319,7 @@ async function bridge(
    * certificate would receive the auth token on open — enough to open its own
    * root shell on the real NAS even though this console refused the first one.
    */
-  verifyPinOnUpgrade(nas, conn.fingerprint, (seen) => {
+  verifyPinOnUpgrade(shell, conn.fingerprint, (seen) => {
     pinRejected = true;
     say(
       "The NAS certificate does not match the saved pin. If it was renewed, update the pin in Settings; if it was not, do not trust this connection.",
@@ -182,14 +327,20 @@ async function bridge(
     console.error(`[shell] NAS certificate pin mismatch (saw ${seen.slice(0, 16)}…); refusing to open the shell`);
   });
 
-  nas.on("open", () => {
+  shell.on("open", () => {
     // An empty command is a login shell, which is what the Terminal page
     // has always asked for.
-    nas.send(JSON.stringify({ token, options: { command, tty_size: { rows: 24, cols: 80 } } }));
+    // For an app the NAS wants the app and container named and runs
+    // `docker exec -it` itself; `command` there is the program inside the
+    // container, one path and no arguments. sh, because every image has it.
+    const options = appTarget
+      ? { app_name: appTarget.app, container_id: appTarget.container, command: "/bin/sh" }
+      : { command };
+    shell.send(JSON.stringify({ token, options: { ...options, tty_size: { rows: 24, cols: 80 } } }));
   });
 
-  nas.on("message", (raw) => {
-    const text = raw.toString();
+  shell.on("message", (raw) => {
+    const text = ready ? decoder.decode(raw as Buffer, { stream: true }) : raw.toString();
     // The first frame is a JSON handshake; everything after it is terminal
     // output and must be forwarded byte for byte, escape codes included.
     if (!ready) {
@@ -198,6 +349,7 @@ async function bridge(
         if (msg.msg === "connected") {
           ready = true;
           sessionId = String(msg.id ?? "");
+          if (wantedSize) resize(wantedSize);
           return;
         }
         if (msg.msg === "failed") {
@@ -210,30 +362,30 @@ async function bridge(
         ready = true;
       }
     }
+    if (!spoke) {
+      spoke = true;
+      if (lastSize) resize(lastSize);
+    }
     if (client.readyState === WebSocket.OPEN) client.send(text);
   });
 
-  nas.on("error", (e) => {
+  shell.on("error", (e) => {
     // A pin mismatch terminates the socket ourselves, which raises a generic
     // close-before-established error here. The real reason was already said at
     // the upgrade; this would otherwise overwrite it with noise.
     if (!pinRejected) say(`Shell connection failed: ${e.message}`);
     client.close();
   });
-  nas.on("close", () => client.close());
+  shell.on("close", () => client.close());
 
+  client.off("message", early);
+  if (earlySize) resize(earlySize);
   client.on("message", (raw) => {
     const text = raw.toString();
     // Resize requests arrive as a JSON control frame; keystrokes are raw.
     if (text.startsWith('{"resize"')) {
       try {
-        const { resize } = JSON.parse(text) as { resize: { cols: number; rows: number } };
-        if (sessionId) {
-          void store
-            .clientFor(conn)
-            .call("core.resize_shell", [sessionId, resize.cols, resize.rows])
-            .catch(() => {});
-        }
+        resize((JSON.parse(text) as { resize: { cols: number; rows: number } }).resize);
         return;
       } catch {
         /* fall through and treat it as input */
@@ -245,9 +397,6 @@ async function bridge(
     // without a word — no error, no close, the keystroke simply never arrives.
     // Sent as text, the terminal printed the login banner and then ignored
     // everything typed into it.
-    if (nas.readyState === WebSocket.OPEN) nas.send(Buffer.from(text, "utf8"), { binary: true });
+    if (shell.readyState === WebSocket.OPEN) shell.send(Buffer.from(text, "utf8"), { binary: true });
   });
-
-  client.on("close", () => nas.close());
-  client.on("error", () => nas.close());
 }

@@ -1,5 +1,7 @@
 # Weekly, grouped, so an update is one pull request to read rather than nine.
-# Security advisories still arrive on their own the day they are published.
+# Advisories arrive on their own, the day they are published, only if
+# "Dependabot alerts" and "Dependabot security updates" are switched on under
+# Settings → Code security. This file does not turn them on.
 version: 2
 updates:
   - package-ecosystem: npm

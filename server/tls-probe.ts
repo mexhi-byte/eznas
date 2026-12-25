@@ -1,4 +1,5 @@
 import { connect } from "node:tls";
+import { serverNameFor } from "./pinned.js";
 
 /**
  * What certificate a NAS presents, so the console can offer to pin it.
@@ -47,7 +48,13 @@ export const prettyFingerprint = (hex: string): string =>
 export async function probeCertificate(url: string, timeoutMs = 5_000): Promise<SeenCertificate> {
   const { host, port } = hostPortOf(url);
   return await new Promise<SeenCertificate>((resolve, reject) => {
-    const socket = connect({ host, port, servername: host, rejectUnauthorized: false, timeout: timeoutMs });
+    const socket = connect({
+      host,
+      port,
+      servername: serverNameFor(host),
+      rejectUnauthorized: false,
+      timeout: timeoutMs,
+    });
     const fail = (e: Error) => {
       socket.destroy();
       reject(e);

@@ -3,6 +3,7 @@ import { del, post, put, useResource } from "./api";
 import { Card, Empty, ErrorBanner, Loading } from "./components";
 import { DangerConfirm, Field, Input, Modal, Select, Toggle, useSubmit } from "./ui";
 import { GroupsPage } from "./groups";
+import { useIsAdmin } from "./role";
 
 /* ------------------------------------------------------------------ users */
 
@@ -49,6 +50,8 @@ function PeoplePage() {
   );
   const [editing, setEditing] = useState<User | "new" | null>(null);
   const [removing, setRemoving] = useState<User | null>(null);
+  const [deleteGroup, setDeleteGroup] = useState(false);
+  const admin = useIsAdmin();
 
   return (
     <>
@@ -59,13 +62,15 @@ function PeoplePage() {
         </div>
         <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
           <Toggle checked={showBuiltin} onChange={setShowBuiltin} label="Show built-in" />
-          <button
-            className="btn primary"
-            style={{ flex: "none", padding: "8px 16px" }}
-            onClick={() => setEditing("new")}
-          >
-            Add user
-          </button>
+          {admin && (
+            <button
+              className="btn primary"
+              style={{ flex: "none", padding: "8px 16px" }}
+              onClick={() => setEditing("new")}
+            >
+              Add user
+            </button>
+          )}
         </div>
       </div>
 
@@ -105,19 +110,24 @@ function PeoplePage() {
                       </div>
                     </td>
                     <td>
-                      <div style={{ display: "flex", gap: 6, justifyContent: "flex-end" }}>
-                        <button className="btn" style={{ flex: "none" }} onClick={() => setEditing(u)}>
-                          Edit
-                        </button>
-                        <button
-                          className="btn danger"
-                          style={{ flex: "none" }}
-                          disabled={u.builtin}
-                          onClick={() => setRemoving(u)}
-                        >
-                          Delete
-                        </button>
-                      </div>
+                      {admin && (
+                        <div style={{ display: "flex", gap: 6, justifyContent: "flex-end" }}>
+                          <button className="btn" style={{ flex: "none" }} onClick={() => setEditing(u)}>
+                            Edit
+                          </button>
+                          <button
+                            className="btn danger"
+                            style={{ flex: "none" }}
+                            disabled={u.builtin}
+                            onClick={() => {
+                              setDeleteGroup(false);
+                              setRemoving(u);
+                            }}
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -153,9 +163,24 @@ function PeoplePage() {
           verb="Delete"
           onCancel={() => setRemoving(null)}
           onConfirm={async (confirm) => {
-            await del(`/api/users/${removing.id}`, { confirm, deleteGroup: true });
+            await del(`/api/users/${removing.id}`, { confirm, deleteGroup });
             await reload();
           }}
+          extra={
+            <div style={{ marginTop: 12 }}>
+              {/* Asked, and off unless chosen: this used to be sent as "yes"
+                  for everyone, without a word on screen. */}
+              <Toggle
+                checked={deleteGroup}
+                onChange={setDeleteGroup}
+                label={`Also delete the group that was made for ${removing.username}`}
+              />
+              <p className="modal-text" style={{ marginTop: 8 }}>
+                Files they own are kept and show a number where the name was. Leave the group if other people were put
+                in it, or if folders were shared with it.
+              </p>
+            </div>
+          }
         />
       )}
     </>
@@ -203,6 +228,7 @@ function UserForm({
     <Modal
       title={user ? `Edit ${user.username}` : "Add a user"}
       onClose={onClose}
+      busy={busy}
       footer={
         <>
           <button className="btn" onClick={onClose} disabled={busy}>
@@ -231,6 +257,7 @@ function UserForm({
       <Field label="Email">
         <Input
           type="email"
+          autoComplete="off"
           value={email ?? ""}
           onChange={(e) => setEmail(e.target.value)}
           placeholder="jane@example.com"
@@ -245,7 +272,12 @@ function UserForm({
             : "Leave blank to create the account with password login disabled — useful for key-only or SMB-only accounts."
         }
       >
-        <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
+        <Input
+          type="password"
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          autoComplete="new-password"
+        />
       </Field>
 
       {!user && (

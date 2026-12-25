@@ -99,3 +99,25 @@ export function iconFor(
   if (ownIcon) return ownIcon;
   return index?.get(appName.toLowerCase()) ?? null;
 }
+
+/**
+ * The portals an app advertises, less anything that is not a web address.
+ *
+ * These come from the app's own metadata and end up in an `href`. A catalog
+ * entry — or a compose label on a custom app — that said `javascript:…` would
+ * run in the console's origin when clicked, with the administrator's session.
+ */
+export function safePortals(portals: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!portals || typeof portals !== "object") return out;
+  for (const [name, value] of Object.entries(portals as Record<string, unknown>)) {
+    if (typeof value !== "string") continue;
+    try {
+      const u = new URL(value);
+      if (u.protocol === "http:" || u.protocol === "https:") out[name] = u.toString();
+    } catch {
+      /* not a URL at all */
+    }
+  }
+  return out;
+}

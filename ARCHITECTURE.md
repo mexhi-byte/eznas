@@ -44,4 +44,15 @@ Every request passes, in order: same-origin and content-type checks on
 writes; the session; the role gate (a viewer may `GET` and nothing else); the
 first-run gate (an account still holding a generated password may only change
 it). Then the console's own routes, then the NAS routes. Destructive routes
-additionally require the name of the thing typed back, enforced on the server.
+additionally require the name of the thing typed back, enforced on the server
+against a name the server looked up — never against another field of the same
+request.
+
+## What it runs as
+
+One container, started as root for as long as it takes to hand `/data` to an
+unprivileged user, then running as that user with no capabilities, a read-only
+root filesystem and `no-new-privileges`. The code in the image is root-owned.
+Everything the console writes is under `/data`. When the console runs on the
+NAS it manages, that folder is also a path under `/mnt` on that NAS;
+`EZNAS_HOST_DIR` names it so the file browser can refuse it to viewers.

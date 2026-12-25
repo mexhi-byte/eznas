@@ -1,4 +1,4 @@
-import { createServer, type Server } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer, type WebSocket } from "ws";
 
@@ -106,6 +106,11 @@ const disks = [
   },
 ];
 
+/** The partition type ZFS gives the one partition it makes on a pool member. */
+const ZFS_PARTITION = "6a898cc3-1dd2-11b2-99a6-080020736631";
+/** And the type of an ordinary data partition, as a drive from a Windows machine has. */
+const BASIC_DATA_PARTITION = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
+
 const leaf = (d: (typeof disks)[number], extra: Record<string, unknown> = {}) => ({
   type: "DISK",
   disk: d.name,
@@ -178,6 +183,12 @@ const prop = (parsed: unknown, value?: string) => ({
   value: value ?? String(parsed),
   rawvalue: String(parsed),
 });
+/** A property nobody set, as the NAS sends it: the object is there and its value is null. */
+const unset = (rawvalue: string, parsed: unknown = null) => ({ parsed, value: null, rawvalue });
+// The properties a real 25.04 answers with, as far as the console reads them.
+// There is no `referenced` among them, whatever was asked for: what a dataset
+// itself holds arrives as `usedbydataset`. And a dataset that is not encrypted
+// still has a `key_format`, with nothing in it.
 const dataset = (name: string, used: number, avail: number, extra: Record<string, unknown> = {}) => ({
   id: name,
   name,
@@ -187,10 +198,11 @@ const dataset = (name: string, used: number, avail: number, extra: Record<string
   mountpoint: `/mnt/${name}`,
   used: prop(used),
   available: prop(avail),
-  referenced: prop(used),
-  quota: prop(0),
+  usedbydataset: prop(used),
+  quota: unset("0"),
   compressratio: prop(1.12, "1.12x"),
-  encryption: prop("off"),
+  key_format: unset("none", "none"),
+  encryption_algorithm: unset("off", "off"),
   ...extra,
 });
 const datasets = [
@@ -202,8 +214,8 @@ const datasets = [
   dataset("tank/private", 120 * GiB, 12.6 * TiB, {
     encrypted: true,
     locked: true,
-    key_format: prop("PASSPHRASE"),
-    keyformat: prop("PASSPHRASE"),
+    key_format: prop("passphrase", "PASSPHRASE"),
+    encryption_algorithm: prop("aes-256-gcm", "AES-256-GCM"),
   }),
   dataset("fast", 0.42 * TiB, 0.58 * TiB),
   dataset("fast/apps", 0.4 * TiB, 0.58 * TiB),
@@ -588,6 +600,95 @@ const tree: Record<string, Array<{ name: string; type: "DIRECTORY" | "FILE"; siz
   "/mnt/fast": [{ name: "apps", type: "DIRECTORY", size: 0, mount: true }],
 };
 
+/* ---------------------------------------------------- the tree, as a disk */
+
+type Node = { name: string; type: "DIRECTORY" | "FILE"; size: number; mount?: boolean };
+const dirOf = (path: string): string => path.slice(0, path.lastIndexOf("/")) || "/";
+const baseOf = (path: string): string => path.slice(path.lastIndexOf("/") + 1);
+
+function entryAt(path: string): Node | undefined {
+  return tree[dirOf(path)]?.find((e) => e.name === baseOf(path));
+}
+
+/** mkdir -p */
+function makeDirs(path: string): void {
+  if (path === "/mnt" || path === "/" || entryAt(path)) return;
+  makeDirs(dirOf(path));
+  (tree[dirOf(path)] ??= []).push({ name: baseOf(path), type: "DIRECTORY", size: 0 });
+  tree[path] ??= [];
+}
+
+/** mv, with everything beneath it. False if there is nothing at `from`. */
+function moveNode(from: string, to: string): boolean {
+  const node = entryAt(from);
+  if (!node) return false;
+  tree[dirOf(from)] = tree[dirOf(from)]!.filter((e) => e !== node);
+  makeDirs(dirOf(to));
+  (tree[dirOf(to)] ??= []).push({ ...node, name: baseOf(to), mount: false });
+  for (const key of Object.keys(tree)) {
+    if (key === from || key.startsWith(`${from}/`)) {
+      tree[`${to}${key.slice(from.length)}`] = tree[key]!;
+      delete tree[key];
+    }
+  }
+  return true;
+}
+
+function removeInside(dir: string): void {
+  for (const key of Object.keys(tree)) if (key.startsWith(`${dir}/`)) delete tree[key];
+  if (tree[dir]) tree[dir] = [];
+}
+
+/**
+ * The few commands the console sends, carried out on the tree.
+ *
+ * Not a shell: it recognises the exact lines nas-exec.ts builds — move,
+ * recycle, restore, empty — and answers with the exit status the real script
+ * would give. Anything else exits 0 having printed nothing, which is what
+ * sends a search down its listdir fallback.
+ */
+function runCommand(line: string): { code: number; said: string } {
+  const quoted = /'((?:[^']|'\\'')*)'/g;
+  const unquote = (q: string) => q.replace(/'\\''/g, "'");
+  const script = /^\(?\s*sh -c '(?:[^']|'\\'')*' (\w+)((?: '(?:[^']|'\\'')*')+)\s*\)?$/.exec(line.trim());
+  if (!script) return { code: 0, said: "" };
+  const args = [...script[2]!.matchAll(quoted)].map((m) => unquote(m[1]!));
+  const [a, b, c] = args as [string, string, string];
+  const missing = { code: 1, said: `mv: cannot stat '${a}': No such file or directory\r\n` };
+  switch (script[1]) {
+    case "mv":
+      if (entryAt(b)) return { code: 17, said: "" };
+      return moveNode(a, b) ? { code: 0, said: "" } : missing;
+    case "recycle":
+      return moveNode(a, entryAt(b) ? c : b) ? { code: 0, said: "" } : missing;
+    case "restore":
+      if (entryAt(b)) return moveNode(a, c) ? { code: 18, said: "" } : missing;
+      return moveNode(a, b) ? { code: 0, said: "" } : missing;
+    case "empty":
+      removeInside(a);
+      return { code: 0, said: "" };
+    default:
+      return { code: 0, said: "" };
+  }
+}
+
+/** Run a decoded script: its commands in turn, a step marker after each. */
+function runScript(script: string): { output: string; code: number } {
+  let output = "";
+  let code = 0;
+  for (const line of script.split("\n")) {
+    const step = /^printf '\\n(__EZ_[0-9a-f]+_I\d+_)%s__\\n' "\$\?"$/.exec(line.trim());
+    if (step) {
+      output += `\r\n${step[1]}${code}__\r\n`;
+      continue;
+    }
+    const result = runCommand(line);
+    output += result.said;
+    code = result.code;
+  }
+  return { output, code };
+}
+
 /* ------------------------------------------------------------- answers */
 
 type Params = unknown[];
@@ -609,11 +710,75 @@ const filterBy = <T extends Record<string, unknown>>(rows: T[], filters: unknown
 
 let nextId = 5000;
 const job = () => ++nextId;
+/** The pool apps live on; the demo NAS has one chosen. */
+let dockerPool: string | null = "tank";
+/** What a finished job answered with, for the few whose result the console reads. */
+const jobResults = new Map<number, unknown>();
+const jobWith = (result: unknown) => {
+  const id = job();
+  jobResults.set(id, result);
+  return id;
+};
+/** Pools taken out with `pool.export` and not destroyed: what `pool.import_find` then reports. */
+const exportedPools: Array<(typeof pools)[number]> = [];
+
+/** Tokens handed out by `auth.generate_token`: what the upload endpoint and a token sign-in accept. */
+const tokens = new Set<string>();
+
+/**
+ * The shells that are open, by the id each was given at its handshake.
+ *
+ * `cols` and `rows` are the size the shell really has, which is not always the
+ * last one asked for: see `core.resize_shell`.
+ */
+const shells = new Map<string, { cols: number; rows: number; hasTerminal: boolean; lost: number }>();
+/** How long after naming a session the shell has a terminal and says its first words. */
+const SHELL_STARTS_MS = 100;
+
+/** API keys the mock accepts: the one it starts with, and any made by `api_key.create`. */
+const apiKeys: Array<{ id: number; name: string; username: string; key: string; expires_at: null }> = [
+  {
+    id: Number(/^(\d+)-/.exec(API_KEY)?.[1] ?? 1),
+    name: "eznas",
+    username: "truenas_admin",
+    key: API_KEY,
+    expires_at: null,
+  },
+];
 const rows = (n: number, gen: (i: number) => number[]) => Array.from({ length: n }, (_, i) => gen(i));
 
 const handlers: Record<string, (p: Params) => unknown> = {
-  "auth.login_with_api_key": (p) => arg<string>(p, 0) === API_KEY,
-  "auth.generate_token": () => "mock-shell-token",
+  "auth.login_with_api_key": (p) => apiKeys.some((k) => k.key === arg<string>(p, 0)),
+  "auth.me": () => ({
+    pw_name: "truenas_admin",
+    pw_uid: 950,
+    account_attributes: ["LOCAL", "SYS_ADMIN"],
+    privilege: { roles: ["FULL_ADMIN"], web_shell: true, webui_access: true },
+  }),
+  "api_key.query": (p) => {
+    const filters = arg<Array<[string, string, unknown]>>(p, 0) ?? [];
+    return apiKeys
+      .filter((k) => filters.every(([field, , value]) => (k as Record<string, unknown>)[field] === value))
+      .map(({ key: _key, ...row }) => row);
+  },
+  "api_key.create": (p) => {
+    const input = arg<{ name: string; username: string }>(p, 0);
+    const id = Math.max(...apiKeys.map((k) => k.id)) + 1;
+    const row = { id, name: input.name, username: input.username, key: `${id}-${"m".repeat(64)}`, expires_at: null };
+    apiKeys.push(row);
+    return row;
+  },
+  "api_key.delete": (p) => {
+    const at = apiKeys.findIndex((k) => k.id === arg<number>(p, 0));
+    if (at < 0) throw new Error("no such key");
+    apiKeys.splice(at, 1);
+    return true;
+  },
+  "auth.generate_token": () => {
+    const token = `mock-token-${++nextId}`;
+    tokens.add(token);
+    return token;
+  },
   "core.subscribe": () => true,
   "core.get_methods": () => ({
     "pool.create": { job: true },
@@ -632,11 +797,24 @@ const handlers: Record<string, (p: Params) => unknown> = {
         state: "SUCCESS",
         progress: { percent: 100, description: "Done" },
         error: null,
-        result: null,
+        result: jobResults.get(id) ?? null,
       },
     ];
   },
-  "core.resize_shell": () => true,
+  // As the real NAS: the session is named before its shell has a terminal, and
+  // a resize in that gap is answered "done" and changes nothing.
+  "core.resize_shell": (p) => {
+    const session = shells.get(String(arg<string>(p, 0)));
+    if (!session) return true;
+    if (!session.hasTerminal) session.lost++;
+    else Object.assign(session, { cols: Number(arg<number>(p, 1)), rows: Number(arg<number>(p, 2)) });
+    return true;
+  },
+  "docker.config": () => ({ id: 1, pool: dockerPool, dataset: dockerPool ? `${dockerPool}/ix-apps` : null }),
+  "docker.update": (p) => {
+    dockerPool = String((arg<{ pool?: unknown }>(p, 0) ?? {}).pool ?? "") || null;
+    return job();
+  },
   "system.info": () => ({
     version: "25.04.2",
     hostname: "demo-nas",
@@ -653,10 +831,50 @@ const handlers: Record<string, (p: Params) => unknown> = {
   "pool.query": (p) => filterBy(pools, p[0]),
   "pool.create": () => job(),
   "pool.scrub": () => job(),
-  "pool.export": () => job(),
+  // As the real NAS: a disconnected pool leaves the list and, unless it was
+  // destroyed, waits on its drives to be found and imported again.
+  "pool.export": (p) => {
+    const i = pools.findIndex((x) => x.id === Number(arg<number>(p, 0)));
+    if (i >= 0) {
+      const [gone] = pools.splice(i, 1);
+      if ((arg<{ destroy?: boolean }>(p, 1) ?? {}).destroy !== true) exportedPools.push(gone);
+    }
+    return job();
+  },
+  "pool.import_find": () =>
+    jobWith(
+      exportedPools.map((x) => ({ name: x.name, guid: `90000000${x.id}`, status: "ONLINE", hostname: "demo-nas" })),
+    ),
+  "pool.import_pool": (p) => {
+    const guid = String((arg<{ guid?: unknown }>(p, 0) ?? {}).guid ?? "");
+    const i = exportedPools.findIndex((x) => `90000000${x.id}` === guid);
+    if (i < 0) throw new Error("[ENOENT] pool_import.guid: pool not found");
+    pools.push(...exportedPools.splice(i, 1));
+    return job();
+  },
   "pool.offline": () => true,
-  "pool.replace": () => job(),
-  "pool.dataset.query": (p) => filterBy(datasets, p[0]),
+  // As the real middleware does: the new drive is named by identifier, and a
+  // bare device name is "not found".
+  "pool.replace": (p) => {
+    const disk = String((p[1] as { disk?: unknown } | undefined)?.disk ?? "");
+    if (!disk.startsWith("{")) throw new Error(`[ENOENT] options.disk: Disk '${disk}' not found.`);
+    return job();
+  },
+  // As the real NAS: with a list of properties, `encrypted` is only there when
+  // "encryption" was asked for, and `locked` only when "keystatus" was too. A
+  // filter on a field that was left out matches nothing.
+  "pool.dataset.query": (p) => {
+    const wanted = (arg<{ extra?: { properties?: unknown } }>(p, 1) ?? {}).extra?.properties;
+    if (!Array.isArray(wanted)) return filterBy(datasets, p[0]);
+    const trimmed = datasets.map((d) => {
+      const row: Record<string, unknown> = { ...d };
+      if (!wanted.includes("encryption")) delete row.encrypted;
+      if (!wanted.includes("encryption") || !wanted.includes("keystatus")) delete row.locked;
+      if (!wanted.includes("keyformat")) delete row.key_format;
+      return row;
+    });
+    return filterBy(trimmed, p[0]);
+  },
   "pool.dataset.create": (p) => ({
     ...dataset(String((arg<Record<string, unknown>>(p, 0) ?? {}).name ?? "tank/new"), 0, 12 * TiB),
   }),
@@ -777,28 +995,37 @@ const handlers: Record<string, (p: Params) => unknown> = {
       })),
       p[0],
     ),
-  "disk.details": () => ({
-    used: disks
-      .filter((d) => d.pool)
-      .map((d) => ({
-        ...d,
-        imported_zpool: d.pool,
-        exported_zpool: null,
-        partitions: [{ name: `${d.name}1`, size: d.size - 2 * GiB, partition_type: "zfs" }],
-        sectorsize: 4096,
-        duplicate_serial: [],
-      })),
-    unused: disks
-      .filter((d) => !d.pool)
-      .map((d) => ({
-        ...d,
-        imported_zpool: null,
-        exported_zpool: null,
-        partitions: [],
-        sectorsize: 4096,
-        duplicate_serial: [],
-      })),
-  }),
+  // As the real NAS: `partitions` is always there and always empty unless the
+  // caller asks for it to be filled in. A console that forgets to ask sees
+  // every spare drive as blank.
+  "disk.details": (p) => {
+    const joined = (arg<{ join_partitions?: boolean }>(p, 0) ?? {}).join_partitions === true;
+    const row = (d: (typeof disks)[number], partitions: unknown[]) => ({
+      ...d,
+      devname: d.name,
+      identifier: `{serial}${d.serial}`,
+      imported_zpool: d.pool,
+      exported_zpool: null,
+      partitions: joined ? partitions : [],
+      sectorsize: 4096,
+      duplicate_serial: [],
+    });
+    const part = (d: (typeof disks)[number], size: number, type: string) => ({
+      name: `${d.name}1`,
+      id: `${d.name}1`,
+      path: `/dev/${d.name}1`,
+      disk: d.name,
+      partition_number: 1,
+      partition_type: type,
+      size,
+    });
+    return {
+      used: disks.filter((d) => d.pool).map((d) => row(d, [part(d, d.size - 2 * GiB, ZFS_PARTITION)])),
+      // The spare drive came out of another machine and still carries what was
+      // on it, which is the case the "not empty" warning exists for.
+      unused: disks.filter((d) => !d.pool).map((d) => row(d, [part(d, d.size - 2 * GiB, BASIC_DATA_PARTITION)])),
+    };
+  },
   "disk.temperatures": () => Object.fromEntries(disks.map((d) => [d.name, d.temp])),
   "disk.retaste": () => true,
   "disk.wipe": () => job(),
@@ -853,8 +1080,8 @@ const handlers: Record<string, (p: Params) => unknown> = {
   "app.update": () => job(),
   "app.upgrade": () => job(),
   "app.delete": () => job(),
-  "app.start": () => null,
-  "app.stop": () => null,
+  "app.start": () => job(),
+  "app.stop": () => job(),
   "app.redeploy": () => job(),
   "catalog.get_app_details": (p) => {
     const row = catalog.find((c) => c.name === arg(p, 0)) ?? catalog[0];
@@ -940,7 +1167,9 @@ const handlers: Record<string, (p: Params) => unknown> = {
   "group.delete": () => true,
   "filesystem.listdir": (p) => {
     const path = String(arg(p, 0)).replace(/\/+$/, "") || "/mnt";
-    const list = tree[path];
+    // A folder its parent lists is there, whether or not anything was written
+    // for it: it is empty, not missing.
+    const list = tree[path] ?? (entryAt(path)?.type === "DIRECTORY" ? [] : undefined);
     if (!list) throw new Error(`[ENOENT] Directory ${path} does not exist`);
     return list.map((e) => ({
       name: e.name,
@@ -968,7 +1197,27 @@ const handlers: Record<string, (p: Params) => unknown> = {
       avail_bytes: ds ? Number(ds.available.parsed) : 0,
     };
   },
-  "filesystem.stat": (p) => ({ realpath: arg(p, 0), type: "DIRECTORY", size: 0, mode: 16877, uid: 3001, gid: 3001 }),
+  "filesystem.stat": (p) => {
+    const path = String(arg(p, 0)).replace(/\/+$/, "") || "/mnt";
+    const parent = path.slice(0, path.lastIndexOf("/")) || "/";
+    const found = entryAt(path);
+    // Truthful where the tree knows the folder it would be in; anywhere else
+    // it answers as it always did, so a page asking about a path the fixtures
+    // never described still renders.
+    if (!found && path !== "/mnt" && (tree[parent] || entryAt(parent))) {
+      throw new Error(`[ENOENT] Path ${path} not found`);
+    }
+    const isFile = found?.type === "FILE";
+    return {
+      realpath: path,
+      type: isFile ? "FILE" : "DIRECTORY",
+      size: found?.size ?? 0,
+      mode: isFile ? 33188 : 16877,
+      uid: 3001,
+      gid: 3001,
+      mtime: now / 1000,
+    };
+  },
   "filesystem.getacl": (p) => ({
     path: arg(p, 0),
     uid: 3001,
@@ -999,6 +1248,7 @@ const handlers: Record<string, (p: Params) => unknown> = {
     },
   ],
   "interface.has_pending_changes": () => false,
+  "interface.checkin_waiting": () => null,
   "interface.update": () => true,
   "interface.commit": () => true,
   "interface.checkin": () => true,
@@ -1048,8 +1298,33 @@ const handlers: Record<string, (p: Params) => unknown> = {
     { id: "25.04.2", active: true, created: daysAgo(40) },
     { id: "25.04.1", active: false, created: daysAgo(120) },
   ],
+  // The graphs the NAS keeps; the drives are the ones with a line each.
+  "reporting.netdata_graphs": () => [
+    { name: "cpu", identifiers: null },
+    { name: "memory", identifiers: null },
+    { name: "interface", identifiers: ["eno1"] },
+    { name: "disk", identifiers: disks.map((d) => `${d.model} | ${d.name} | {serial}${d.name}`) },
+  ],
   "reporting.netdata_get_data": (p) => {
-    const spec = (arg<Array<Record<string, unknown>>>(p, 0) ?? [])[0] ?? {};
+    const specs = arg<Array<Record<string, unknown>>>(p, 0) ?? [];
+    const spec = specs[0] ?? {};
+    if (spec.name === "disk") {
+      // One answer per drive, quiet by day and busy when the backups run.
+      const n = 720;
+      const start = Math.floor(now / 1000) - n * 120;
+      return specs.map((s, k) => ({
+        name: "disk",
+        identifier: s.identifier,
+        legend: ["time", "reads", "writes"],
+        data: rows(n, (i) => [
+          200_000 + Math.abs(Math.sin(i / 31 + k)) * 6_000_000,
+          100_000 + Math.abs(Math.sin(i / 19 + k)) * 3_000_000,
+        ]).map((v, i) => [start + i * 120, ...v]),
+        start,
+        end: start + n * 120,
+        aggregations: {},
+      }));
+    }
     const n = 720;
     const start = Math.floor(now / 1000) - n * 120;
     const legend =
@@ -1123,6 +1398,45 @@ function api(ws: WebSocket): void {
         authed = handlers[method](params) === true;
         return reply(authed);
       }
+      if (method === "auth.login_with_token") {
+        authed = tokens.has(String(params[0]));
+        return reply(authed);
+      }
+      // An app's log stream, as the real NAS serves it: one event per line.
+      if (authed && method === "core.subscribe" && String(params[0]).startsWith("app.container_log_follow:")) {
+        let n = 0;
+        const collection = String(params[0]);
+        // The stream is of one container of one app, both named; there is no
+        // following "an app" or a container that is not this app's.
+        const asked = JSON.parse(collection.slice(collection.indexOf(":") + 1)) as {
+          app_name?: string;
+          container_id?: string;
+        };
+        const running = apps.find((a) => a.name === asked.app_name)?.active_workloads.container_details ?? [];
+        if (!running.some((c) => c.id === asked.container_id)) {
+          return fail(`[ENOENT] ${asked.app_name ?? "?"} has no container ${asked.container_id ?? "?"}`);
+        }
+        const lines = setInterval(() => {
+          if (ws.readyState !== ws.OPEN) return clearInterval(lines);
+          n++;
+          ws.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              method: "collection_update",
+              params: {
+                msg: "added",
+                collection,
+                fields: {
+                  timestamp: new Date().toISOString().replace("T", " "),
+                  data: `[info] request handled in ${(Math.random() * 40 + 3).toFixed(1)}ms (mock log line ${n})\n`,
+                },
+              },
+            }),
+          );
+        }, 700);
+        ws.on("close", () => clearInterval(lines));
+        return reply("mock-subscription");
+      }
       if (!authed) return fail("Not authenticated");
       if (method === "core.subscribe" && params[0] === "reporting.realtime" && !subscribed) {
         subscribed = setInterval(() => {
@@ -1147,43 +1461,70 @@ function api(ws: WebSocket): void {
   });
 }
 
-/** A pretend shell: a prompt, echo, and for the app console a stream of log lines. */
+/** A pretend shell: a prompt and an echo, on the NAS or inside an app's container. */
 function shell(ws: WebSocket): void {
   let ready = false;
-  let logs: ReturnType<typeof setInterval> | null = null;
+  let starting: ReturnType<typeof setTimeout> | null = null;
+  const sessionId = `mock-session-${++nextId}`;
+  ws.on("close", () => {
+    if (starting) clearTimeout(starting);
+    shells.delete(sessionId);
+  });
+  // The script the console is spelling out, a base64 line at a time.
+  let spelled = "";
   ws.on("message", (raw) => {
     const text = raw.toString();
+    if (ready && text.endsWith("\r") && text.length > 1) {
+      // The console's own lines — see runScript in server/nas-exec.ts. They
+      // are carried out, not echoed.
+      const line = text.slice(0, -1);
+      if (line === "unset HISTFILE; stty -echo") return;
+      if (line === "__ez=") {
+        spelled = "";
+        return;
+      }
+      const chunk = /^__ez="\$\{__ez\}([A-Za-z0-9+/=]*)"$/.exec(line);
+      if (chunk) {
+        spelled += chunk[1];
+        return;
+      }
+      const last = /base64 -d.*printf '_%s_%s__\\n' ([0-9a-f]+) "\$__rc"$/.exec(line);
+      if (last) {
+        const { output, code } = runScript(Buffer.from(spelled, "base64").toString("utf8"));
+        ws.send(`${output}\r\n__EZ_${last[1]}_${code}__\r\n`);
+        return;
+      }
+    }
     if (!ready) {
       ready = true;
-      let command = "";
+      let inApp = false;
       try {
-        command = String(JSON.parse(text)?.options?.command ?? "");
+        const options = JSON.parse(text)?.options ?? {};
+        // As the real endpoint: an app and a container mean `docker exec`;
+        // any other command is ignored and a login shell starts.
+        inApp = Boolean(options.app_name && options.container_id);
       } catch {
         /* a keystroke before the handshake; ignore */
       }
-      ws.send(JSON.stringify({ msg: "connected", id: "mock-session" }));
-      if (command.startsWith("docker logs")) {
-        let n = 0;
-        logs = setInterval(() => {
-          if (ws.readyState !== ws.OPEN) return;
-          n++;
-          ws.send(
-            `${new Date().toISOString()} [info] request handled in ${(Math.random() * 40 + 3).toFixed(1)}ms (mock log line ${n})\r\n`,
-          );
-        }, 700);
-      } else if (command.startsWith("docker exec")) {
-        ws.send("root@container:/# ");
-      } else {
-        ws.send("\r\nThis is the EzNAS mock. Nothing you type here runs anywhere.\r\ndemo-nas$ ");
-      }
+      // The size in the handshake is not what the shell starts at: a real
+      // 25.04 reports 0×0 until a resize that arrives after it has a terminal.
+      const session = { cols: 0, rows: 0, hasTerminal: false, lost: 0 };
+      shells.set(sessionId, session);
+      ws.send(JSON.stringify({ msg: "connected", id: sessionId }));
+      starting = setTimeout(() => {
+        if (ws.readyState !== ws.OPEN) return;
+        session.hasTerminal = true;
+        ws.send(
+          inApp
+            ? "root@container:/# "
+            : "\r\nThis is the EzNAS mock. Nothing you type here runs anywhere.\r\ndemo-nas$ ",
+        );
+      }, SHELL_STARTS_MS);
       return;
     }
     if (text.startsWith('{"resize"')) return;
     // Echo, with a new prompt on Enter.
     ws.send(text === "\r" ? "\r\ndemo-nas$ " : text);
-  });
-  ws.on("close", () => {
-    if (logs) clearInterval(logs);
   });
 }
 
@@ -1192,12 +1533,46 @@ export interface RunningMock {
   port: number;
   /** What to give the console as the server address. */
   url: string;
+  /** The shells open now, each with the size it really has and how many resizes it lost by being asked too early. */
+  shells(): Array<{ id: string; cols: number; rows: number; lost: number }>;
   close(): Promise<void>;
+}
+
+/**
+ * The upload endpoint, as far as its door goes.
+ *
+ * A real 25.04 reads two kinds of credential here and tells them apart by the
+ * word in front: `Token` is one from `auth.generate_token`, `Bearer` is an API
+ * key. A token sent as Bearer is looked up as a key and refused in those words,
+ * which is how every upload from this console once ended. The file itself is
+ * read to the end and kept nowhere.
+ */
+function upload(req: IncomingMessage, res: ServerResponse): void {
+  const [scheme = "", credential = ""] = String(req.headers.authorization ?? "").split(" ");
+  let refusal: [number, string] | null = null;
+  if (scheme === "Bearer") {
+    if (!apiKeys.some((k) => k.key === credential)) refusal = [401, "Invalid API key"];
+  } else if (scheme === "Token") {
+    if (!tokens.has(credential)) refusal = [403, "Invalid token"];
+  } else {
+    refusal = [401, "Not authenticated"];
+  }
+  req.resume();
+  req.on("end", () => {
+    if (refusal) {
+      res.writeHead(refusal[0], { "content-type": "text/plain" });
+      res.end(refusal[1]);
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ job_id: job() }));
+  });
 }
 
 /** Start answering on a port; 0 picks a free one. */
 export function startMock(port: number): Promise<RunningMock> {
-  const http = createServer((_req, res) => {
+  const http = createServer((req, res) => {
+    if (req.method === "POST" && req.url === "/_upload") return upload(req, res);
     res.writeHead(200, { "content-type": "text/plain" });
     res.end(`EzNAS mock TrueNAS. Point the console at ws://host:port with API key ${API_KEY}\n`);
   });
@@ -1214,6 +1589,7 @@ export function startMock(port: number): Promise<RunningMock> {
         server: http,
         port: actual,
         url: `ws://127.0.0.1:${actual}/api/current`,
+        shells: () => [...shells].map(([id, s]) => ({ id, cols: s.cols, rows: s.rows, lost: s.lost })),
         close: () => new Promise((done) => http.close(() => done())),
       });
     });

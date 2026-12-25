@@ -16,7 +16,7 @@ describe("sessions and the accounts file", () => {
     dir = mkdtempSync(join(tmpdir(), "eznas-epoch-"));
     process.env.DATA_FILE = join(dir, "connections.json");
     process.env.ACCOUNTS_FILE = join(dir, "accounts.json");
-    process.env.SESSION_SECRET = "epoch-test";
+    process.env.SESSION_SECRET = "epoch-test-epoch-test";
     process.env.UI_PASSWORD = "first-password";
     vi.resetModules();
     accounts = await import("../server/accounts.js");

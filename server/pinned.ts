@@ -1,4 +1,12 @@
 import { connect, type TLSSocket, type PeerCertificate } from "node:tls";
+import { connect as connectPlain, isIP, type Socket } from "node:net";
+import {
+  Agent as HttpAgent,
+  request as httpRequest,
+  type ClientRequest,
+  type IncomingMessage,
+  type RequestOptions,
+} from "node:http";
 import type { WebSocket } from "ws";
 import type { Connection } from "./store.js";
 
@@ -30,6 +38,48 @@ export function httpBase(conn: Connection): URL {
 }
 
 /**
+ * An HTTP request written down a socket that `connectPinned` already opened
+ * and checked.
+ *
+ * This used to be `https.request` with `createConnection` and `agent: false`.
+ * Node only honours `createConnection` when no agent is in play, and
+ * `agent: false` is an agent — a fresh default one — so the request quietly
+ * opened its own TLS connection, with ordinary CA checking, and failed on
+ * every self-signed NAS: no upload, preview or download worked against a real
+ * TrueNAS. The verified socket is now the only one the request can get: an
+ * agent whose single job is to hand it over. The socket already speaks TLS
+ * (or does not, for ws://), so the plain HTTP client is the right one for both.
+ */
+export const requestFor =
+  (_conn: Connection) =>
+  (
+    options: RequestOptions & { createConnection: () => TLSSocket | Socket },
+    onResponse: (res: IncomingMessage) => void,
+  ): ClientRequest => {
+    const { createConnection, agent: _ignored, protocol: _protocol, ...rest } = options;
+    class OneSocket extends HttpAgent {
+      override createConnection(): Socket {
+        return createConnection() as Socket;
+      }
+    }
+    return httpRequest({ ...rest, protocol: "http:", agent: new OneSocket({ keepAlive: false }) }, onResponse);
+  };
+
+/**
+ * The name to ask for in the TLS handshake, or none when the NAS was added by
+ * address.
+ *
+ * A server name is a host name; an IP address is not one, and Node says so
+ * with a deprecation warning (DEP0123) each time it is handed one — on every
+ * start, for the many consoles whose NAS is `192.168.…`. The certificate is
+ * checked by fingerprint either way, so nothing is lost by not asking.
+ */
+export function serverNameFor(hostname: string): string | undefined {
+  // A URL writes an IPv6 address in brackets; the address is what is inside.
+  return isIP(hostname.replace(/^\[|\]$/g, "")) ? undefined : hostname;
+}
+
+/**
  * Open a verified connection, or fail having sent nothing.
  *
  * A server with no pin saved connects unverified — that is the documented
@@ -37,16 +87,41 @@ export function httpBase(conn: Connection): URL {
  * that has not set one. What must not happen is a pin that is checked too
  * late to mean anything.
  */
-export function connectPinned(conn: Connection, timeoutMs = 30_000): Promise<TLSSocket> {
+export function connectPinned(conn: Connection, timeoutMs = 30_000): Promise<TLSSocket | Socket> {
   const base = httpBase(conn);
   const port = Number(base.port || (base.protocol === "https:" ? 443 : 80));
+
+  /*
+   * A server added as ws:// has no TLS to speak. This used to open a TLS
+   * connection to it regardless, so every upload, preview and download to
+   * such a server failed on the handshake while the rest of the console
+   * worked. There is no certificate and so no pin to check; that is what the
+   * person chose when they typed ws://, and the JSON-RPC socket already
+   * carries the API key the same way.
+   */
+  if (base.protocol !== "https:") {
+    return new Promise<Socket>((resolve, reject) => {
+      const socket = connectPlain({ host: base.hostname, port }, () => {
+        clearTimeout(timer);
+        resolve(socket);
+      });
+      const timer = setTimeout(() => {
+        socket.destroy();
+        reject(new Error("the NAS took too long to answer"));
+      }, timeoutMs);
+      socket.on("error", (e) => {
+        clearTimeout(timer);
+        reject(new Error(`could not reach the NAS: ${e.message}`));
+      });
+    });
+  }
 
   return new Promise<TLSSocket>((resolve, reject) => {
     const socket = connect(
       {
         host: base.hostname,
         port,
-        servername: base.hostname,
+        servername: serverNameFor(base.hostname),
         // Verification is by fingerprint below, not by CA — see the comment at
         // the top of this file. The check is the next thing that happens.
         rejectUnauthorized: false,

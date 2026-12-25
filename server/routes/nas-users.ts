@@ -67,7 +67,8 @@ export async function handleNasUserRoutes(ctx: NasRouteContext): Promise<boolean
       const b = await bodyOf(req);
       const patch: Record<string, unknown> = {};
       if (optStr(b, "fullName")) patch.full_name = optStr(b, "fullName");
-      if (optStr(b, "email")) patch.email = optStr(b, "email");
+      // An empty string clears it; only an absent field leaves it alone.
+      if (typeof b.email === "string") patch.email = b.email.trim() || null;
       if (optStr(b, "shell")) patch.shell = optStr(b, "shell");
       if (optStr(b, "password")) patch.password = optStr(b, "password");
       if (typeof b.locked === "boolean") patch.locked = b.locked;

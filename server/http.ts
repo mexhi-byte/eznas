@@ -16,17 +16,21 @@ export function json(res: ServerResponse, status: number, body: unknown, headers
   res.end(JSON.stringify(body));
 }
 
-export async function bodyOf(req: IncomingMessage): Promise<Record<string, unknown>> {
+export async function bodyOf(req: IncomingMessage, limit = 256 * 1024): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const c of req) {
     size += (c as Buffer).length;
-    if (size > 256 * 1024) throw new Error("request body too large");
+    if (size > limit) throw new Error("request body too large");
     chunks.push(c as Buffer);
   }
   if (!chunks.length) return {};
   try {
-    return JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>;
+    const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString());
+    // `null`, `[]`, `3`: valid JSON, and every route reads fields off the
+    // result as if it were an object.
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
+    return parsed as Record<string, unknown>;
   } catch {
     throw new Error("expected JSON");
   }
@@ -112,32 +116,123 @@ export function statusForError(e: unknown): number {
 }
 
 /**
+ * How much of a forwarded-address header to believe.
+ *
+ * `hops` is how many proxies the operator runs in front of the console.
+ * `cloudflare` says the outermost one is Cloudflare, which is the only case
+ * in which cf-connecting-ip means anything.
+ */
+export interface ProxyTrust {
+  trusted: boolean;
+  cloudflare: boolean;
+  hops: number;
+}
+
+/**
+ * TRUST_PROXY, read.
+ *
+ * `1`/`true`/`yes`/`on` — one proxy. A number above one — that many. The word
+ * `cloudflare` — a Cloudflare tunnel or proxy, whose cf-connecting-ip header
+ * is then believed.
+ */
+export function proxyTrust(value: string | undefined): ProxyTrust {
+  const v = (value ?? "").trim().toLowerCase();
+  if (v === "cloudflare" || v === "cf") return { trusted: true, cloudflare: true, hops: 1 };
+  if (/^(1|true|yes|on)$/.test(v)) return { trusted: true, cloudflare: false, hops: 1 };
+  if (/^[2-9]$/.test(v)) return { trusted: true, cloudflare: false, hops: Number(v) };
+  return { trusted: false, cloudflare: false, hops: 0 };
+}
+
+/**
  * Where a request came from, for the login rate limit.
  *
  * A forwarded-address header is believed only when the operator has said a
- * proxy is setting it. Believed unconditionally, the header is chosen by the
- * client — and a lockout keyed on a value the client chooses is a lockout
- * anyone can step around by changing one string per attempt. cf-connecting-ip
- * is preferred because Cloudflare sets exactly one; x-forwarded-for is a list
- * and only its first entry is the original client.
+ * proxy is setting it — and then only the part of it the proxy wrote.
+ *
+ * x-forwarded-for is a list each proxy appends to. Its *first* entry is
+ * whatever the client put there; taking that made the lockout a thing anyone
+ * could step around by sending a different made-up address per attempt. The
+ * entry that can be believed is the one the operator's own proxy added: the
+ * last, or with n proxies the n-th from the end.
+ *
+ * cf-connecting-ip is only set by Cloudflare. Behind nginx, Caddy or Traefik
+ * it passes straight through from the client, so it is read only when
+ * TRUST_PROXY says the proxy *is* Cloudflare.
  */
 export function clientAddress(
   headers: Record<string, string | string[] | undefined>,
   remoteAddress: string | undefined,
-  trustProxy: boolean,
+  trust: boolean | ProxyTrust,
 ): string {
-  if (trustProxy) {
-    const cf = headers["cf-connecting-ip"];
-    if (typeof cf === "string" && cf.trim()) return cf.trim();
+  const t: ProxyTrust = typeof trust === "boolean" ? { trusted: trust, cloudflare: false, hops: 1 } : trust;
+  if (t.trusted) {
+    if (t.cloudflare) {
+      const cf = headers["cf-connecting-ip"];
+      const one = (Array.isArray(cf) ? cf[cf.length - 1] : cf)?.trim();
+      if (one) return one;
+    }
     const xff = headers["x-forwarded-for"];
-    const first = (Array.isArray(xff) ? xff[0] : xff)?.split(",")[0]?.trim();
-    if (first) return first;
+    const entries = (Array.isArray(xff) ? xff.join(",") : (xff ?? ""))
+      .split(",")
+      .map((e) => e.trim())
+      .filter(Boolean);
+    const believed = entries[entries.length - Math.max(1, t.hops)] ?? entries[0];
+    if (believed) return believed;
   }
   return remoteAddress ?? "unknown";
 }
 
 /** Whether TRUST_PROXY is set to something that means yes. */
-export const trustProxy = (value: string | undefined): boolean => /^(1|true|yes|on)$/i.test((value ?? "").trim());
+export const trustProxy = (value: string | undefined): boolean => proxyTrust(value).trusted;
+
+/**
+ * Counting failures, by whatever they are keyed on.
+ *
+ * Sign-in is limited twice: by the address the attempts come from, and by the
+ * account they are aimed at. By address alone, somebody with many addresses —
+ * or one header to vary — has unlimited guesses at one account; by account
+ * alone, one address can work its way through every username.
+ */
+export class AttemptLimiter {
+  private readonly records = new Map<string, { count: number; until: number }>();
+  constructor(
+    private readonly max: number,
+    private readonly windowMs: number,
+  ) {
+    setInterval(() => this.prune(), 60_000).unref();
+  }
+  blocked(key: string, now = Date.now()): boolean {
+    const rec = this.records.get(key);
+    if (!rec) return false;
+    if (now > rec.until) {
+      this.records.delete(key);
+      return false;
+    }
+    return rec.count >= this.max;
+  }
+  /** Record a failure; true if that one reached the limit. */
+  fail(key: string, now = Date.now()): boolean {
+    let rec = this.records.get(key);
+    if (!rec || now > rec.until) rec = { count: 0, until: now + this.windowMs };
+    rec.count += 1;
+    this.records.set(key, rec);
+    return rec.count === this.max;
+  }
+  clear(key: string): void {
+    this.records.delete(key);
+  }
+  /** Whether anything is currently counted against this key. */
+  has(key: string, now = Date.now()): boolean {
+    const rec = this.records.get(key);
+    return !!rec && now <= rec.until;
+  }
+  prune(now = Date.now()): void {
+    for (const [key, rec] of this.records) if (now > rec.until) this.records.delete(key);
+  }
+  get size(): number {
+    return this.records.size;
+  }
+}
 
 /**
  * Headers every response carries.
@@ -184,7 +279,7 @@ export const SECURITY_HEADERS: Readonly<Record<string, string>> = {
  * A request with no Origin at all — curl, a script, an old browser — is
  * allowed through; it carries no ambient cookie to abuse.
  */
-export function sameOrigin(headers: Record<string, string | string[] | undefined>, trustProxy: boolean): boolean {
+export function sameOrigin(headers: Record<string, string | string[] | undefined>, behindProxy: boolean): boolean {
   const origin = headers.origin;
   if (typeof origin !== "string" || !origin) return true;
   let originHost: string;
@@ -196,7 +291,7 @@ export function sameOrigin(headers: Record<string, string | string[] | undefined
   const candidates = new Set<string>();
   const host = Array.isArray(headers.host) ? headers.host[0] : headers.host;
   if (host) candidates.add(host.toLowerCase());
-  if (trustProxy) {
+  if (behindProxy) {
     const fwd = Array.isArray(headers["x-forwarded-host"])
       ? headers["x-forwarded-host"][0]
       : headers["x-forwarded-host"];

@@ -69,17 +69,34 @@ function codeAt(secret: string, counter: number): string {
  * between that and handing an attacker extra guesses.
  */
 export function verify(secret: string, code: string, window = 1): boolean {
+  return verifyStep(secret, code, window) !== null;
+}
+
+/**
+ * The same check, answering *which* thirty-second step the code belongs to.
+ *
+ * A code is good for its step and one either side — ninety seconds — and
+ * within that time it was good as often as it was sent: read over a shoulder
+ * or off a proxy log, it signed in a second time. The caller remembers the
+ * step of the last code it accepted and refuses that step or any earlier one,
+ * which makes each code single-use.
+ */
+export function verifyStep(secret: string, code: string, window = 1, now = Date.now()): number | null {
   const cleaned = code.replace(/\D/g, "");
-  if (cleaned.length !== 6) return false;
-  const counter = Math.floor(Date.now() / 30_000);
+  if (cleaned.length !== 6) return null;
+  const counter = Math.floor(now / 30_000);
+  let found: number | null = null;
   for (let drift = -window; drift <= window; drift++) {
     const expected = codeAt(secret, counter + drift);
     // Constant-time even though both are six known-length digits: the habit is
     // cheaper to keep than to remember where it mattered.
-    if (timingSafeEqual(Buffer.from(expected), Buffer.from(cleaned))) return true;
+    if (timingSafeEqual(Buffer.from(expected), Buffer.from(cleaned)) && found === null) found = counter + drift;
   }
-  return false;
+  return found;
 }
+
+/** The code for a moment in time. For tests, and for nothing else. */
+export const codeFor = (secret: string, now = Date.now()): string => codeAt(secret, Math.floor(now / 30_000));
 
 /** The otpauth:// URI an authenticator app scans. */
 export function provisioningUri(secret: string, label: string, issuer: string): string {
@@ -88,10 +105,16 @@ export function provisioningUri(secret: string, label: string, issuer: string): 
   return `otpauth://totp/${i}:${l}?secret=${secret}&issuer=${i}&algorithm=SHA1&digits=6&period=30`;
 }
 
-/** Single-use codes for when the phone is lost, stored hashed by the caller. */
+/**
+ * Single-use codes for when the phone is lost, stored hashed by the caller.
+ *
+ * Eighty bits each. They were forty, hashed with a bare SHA-256 — which, for
+ * anyone holding a copy of the accounts file, is a search of a trillion
+ * values and an afternoon's work.
+ */
 export function recoveryCodes(count = 8): string[] {
   return Array.from({ length: count }, () =>
-    randomBytes(5)
+    randomBytes(10)
       .toString("hex")
       .toUpperCase()
       .match(/.{1,5}/g)!

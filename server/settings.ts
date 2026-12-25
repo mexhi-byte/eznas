@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, existsSync } from "node:fs";
 import { encrypt, decrypt } from "./store.js";
-import { dataFile, writeState } from "./paths.js";
+import { dataFile, keepAside, writeState } from "./paths.js";
+import type { SmtpConfig, SmtpSecurity } from "./smtp.js";
 import type { Webhook } from "./webhooks.js";
 
 /**
@@ -48,7 +49,29 @@ export interface Settings {
     webhooks: Webhook[];
     /** Put a name in the message, so a push reads like a person wrote it. */
     greetName: string;
+    /** A summary of how the servers are, once a week, whether or not anything is wrong. */
+    digest: "off" | "weekly";
   };
+  /**
+   * A mail server of the console's own.
+   *
+   * Mail otherwise goes out through a NAS's mail settings, which cannot carry
+   * the one message that matters most: that the NAS has stopped answering.
+   */
+  smtp: {
+    enabled: boolean;
+    host: string;
+    port: number;
+    security: SmtpSecurity;
+    user: string;
+    /** Encrypted like an API key. Never sent to the browser. */
+    passwordEnc: string | null;
+    from: string;
+    /** Who to write to. Empty means the notification recipients above. */
+    to: string[];
+  };
+  /** When the last weekly summary went out. */
+  digestSentAt: number;
   /**
    * What the household calls this server and its pools.
    *
@@ -66,7 +89,11 @@ export interface Settings {
 const FILE = dataFile("SETTINGS_FILE", "settings.json");
 
 const DEFAULTS: Settings = {
-  theme: "midnight",
+  // Empty means no server-side preference: the browser picks between
+  // daylight and midnight from prefers-color-scheme at first paint, and the
+  // session endpoint stops overriding that pick with a stale default. Once a
+  // user chooses a theme in Settings it is persisted here as its name.
+  theme: "",
   mfa: { enabled: false, secretEnc: null, recoveryHashes: [] },
   notify: {
     watchDisks: true,
@@ -88,7 +115,10 @@ const DEFAULTS: Settings = {
     emailLevel: "warn",
     webhooks: [],
     greetName: "",
+    digest: "off",
   },
+  smtp: { enabled: false, host: "", port: 587, security: "starttls", user: "", passwordEnc: null, from: "", to: [] },
+  digestSentAt: 0,
   names: { server: "", pools: {} },
 };
 
@@ -103,6 +133,7 @@ export function load(): void {
     // Merged over the defaults so a settings file written by an older build
     // gains new keys instead of leaving them undefined.
     const disk = JSON.parse(readFileSync(FILE, "utf8")) as Partial<Settings>;
+    if (!disk || typeof disk !== "object" || Array.isArray(disk)) throw new Error("not a settings object");
     current = {
       ...DEFAULTS,
       ...disk,
@@ -111,18 +142,82 @@ export function load(): void {
         ...DEFAULTS.notify,
         ...(disk.notify ?? {}),
         watch: { ...DEFAULTS.notify.watch, ...((disk.notify as Partial<Settings["notify"]>)?.watch ?? {}) },
-        webhooks: (disk.notify as Partial<Settings["notify"]>)?.webhooks ?? [],
+        webhooks: openWebhooks((disk.notify as Partial<Settings["notify"]>)?.webhooks ?? []),
       },
+      smtp: { ...DEFAULTS.smtp, ...(disk.smtp ?? {}) },
       names: { ...DEFAULTS.names, ...(disk.names ?? {}) },
     };
+    // Written back at once when anything was found in the clear, so a file
+    // from an older build stops holding its webhook addresses as plain text.
+    if (foundInClear) save();
   } catch (e) {
-    console.error("[settings] unreadable, using defaults:", e);
+    // Kept aside: the next save would otherwise replace every webhook, every
+    // nickname and the mail settings with the defaults.
+    const aside = keepAside(FILE);
+    console.error(`[settings] unreadable, using defaults.${aside ? ` The old file was kept as ${aside}.` : ""}`, e);
     current = structuredClone(DEFAULTS);
   }
 }
 
+/*
+ * Push targets are credentials: a Discord or generic webhook address lets
+ * anybody who holds it post, a Telegram bot token is the bot, and an ntfy
+ * topic is the address by another name. They sat in settings.json as plain
+ * text while the API keys beside them were encrypted.
+ *
+ * In memory they stay as they were, so nothing that sends has to know. On
+ * disk each is `enc:<blob>`, sealed with the same key as the API keys. A
+ * value with no prefix is one an older build wrote; it is read as it is and
+ * sealed by the save that follows.
+ */
+const SEALED = "enc:";
+const SECRET_FIELDS = ["url", "botToken", "topic"] as const;
+/** Values that could not be opened — the key changed, or the console is locked — kept so a save does not destroy them. */
+const unopened = new Map<string, string>();
+let foundInClear = false;
+
+function openWebhooks(disk: Webhook[]): Webhook[] {
+  foundInClear = false;
+  unopened.clear();
+  return (Array.isArray(disk) ? disk : []).map((stored) => {
+    const hook = { ...stored };
+    for (const field of SECRET_FIELDS) {
+      const value = hook[field];
+      if (typeof value !== "string" || value === "") continue;
+      if (!value.startsWith(SEALED)) {
+        foundInClear = true;
+        continue;
+      }
+      try {
+        hook[field] = decrypt(value.slice(SEALED.length));
+      } catch {
+        unopened.set(`${hook.id}\n${field}`, value);
+        hook[field] = "";
+        console.error(`[settings] a notification target's ${field} could not be decrypted; it is kept but unused.`);
+      }
+    }
+    return hook;
+  });
+}
+
+function sealWebhooks(hooks: Webhook[]): Webhook[] {
+  return hooks.map((open) => {
+    const hook = { ...open };
+    for (const field of SECRET_FIELDS) {
+      const value = hook[field];
+      if (typeof value === "string" && value !== "") hook[field] = SEALED + encrypt(value);
+      else {
+        const kept = unopened.get(`${hook.id}\n${field}`);
+        if (kept) hook[field] = kept;
+      }
+    }
+    return hook;
+  });
+}
+
 function save(): void {
-  writeState(FILE, JSON.stringify(current, null, 2));
+  const onDisk = { ...current, notify: { ...current.notify, webhooks: sealWebhooks(current.notify.webhooks) } };
+  writeState(FILE, JSON.stringify(onDisk, null, 2));
 }
 
 export const get = (): Settings => current;
@@ -137,10 +232,51 @@ export function patch(next: Partial<Settings>): Settings {
       ...(next.notify ?? {}),
       watch: { ...current.notify.watch, ...(next.notify?.watch ?? {}) },
     },
+    smtp: { ...current.smtp, ...(next.smtp ?? {}) },
     names: { ...current.names, ...(next.names ?? {}) },
   };
   save();
   return current;
+}
+
+/* -------------------------------------------------------------------- mail */
+
+/** The console's own mail server, ready to use — or null when it has none switched on. */
+export function smtpConfig(): SmtpConfig | null {
+  const m = current.smtp;
+  if (!m.enabled || !m.host || !m.from) return null;
+  let password: string | undefined;
+  if (m.passwordEnc) {
+    try {
+      password = decrypt(m.passwordEnc);
+    } catch {
+      // Encrypted under a key this console no longer has. Trying without it
+      // gets the server's own "authentication required", which says what to do.
+      password = undefined;
+    }
+  }
+  return { host: m.host, port: m.port, security: m.security, user: m.user || undefined, password, from: m.from };
+}
+
+/** Who notification mail goes to. */
+export const mailRecipients = (): string[] => (current.smtp.to.length ? current.smtp.to : current.notify.recipients);
+
+/** Save mail settings. `password`: a string sets it, null clears it, undefined leaves it. */
+export function setSmtp(next: Omit<Settings["smtp"], "passwordEnc">, password: string | null | undefined): void {
+  const passwordEnc = password === null ? null : password ? encrypt(password) : current.smtp.passwordEnc;
+  current = { ...current, smtp: { ...next, passwordEnc } };
+  save();
+}
+
+/** What the browser may see of the mail settings: everything but the password. */
+export function smtpView() {
+  const { passwordEnc, ...rest } = current.smtp;
+  return { ...rest, hasPassword: !!passwordEnc };
+}
+
+export function markDigestSent(at = Date.now()): void {
+  current = { ...current, digestSentAt: at };
+  save();
 }
 
 /** What the browser may see — never the TOTP secret or the recovery hashes. */
@@ -165,6 +301,9 @@ export function publicView(forAdmin = true) {
         : [],
       recipients: forAdmin ? current.notify.recipients : [],
     },
+    // Whether the console can send mail by itself. The details are an
+    // administrator's, at /api/console/smtp.
+    smtp: { enabled: current.smtp.enabled, configured: !!(current.smtp.host && current.smtp.from) },
     names: current.names,
   };
 }
@@ -231,6 +370,38 @@ export interface Notice {
   server: string;
   seen: boolean;
   emailed: boolean;
+  /**
+   * Cleared from the list by the person, but the condition has not gone away.
+   *
+   * "Clear all" used to delete the records outright. The records are also how
+   * the watcher knows a standing condition has already been reported, so the
+   * next check found nothing, took every one for new and sent them all again
+   * — clearing the list was the surest way to be notified about everything in
+   * it. A hidden notice is not shown and still counts as reported.
+   */
+  hidden?: boolean;
+  /** Deliveries that have not succeeded yet. See monitors.ts. */
+  pending?: PendingDelivery;
+  /**
+   * The condition went away while a delivery was still owed.
+   *
+   * The notice used to be deleted at that moment, and what it was owed with
+   * it — so a NAS that was down for an hour and came back was never mailed
+   * about at all. It is kept until it has been delivered, under a key of its
+   * own so the next occurrence is still reported.
+   */
+  resolvedAt?: number;
+}
+
+export interface PendingDelivery {
+  /** The connection the notice was raised for; mail is sent through a NAS. */
+  conn: string;
+  /** Ids of the webhooks still owed this notice. */
+  hooks: string[];
+  email: boolean;
+  tries: number;
+  /** Not before this. */
+  nextAt: number;
 }
 
 /** The old disk-shaped record, still on disk in installs that predate notices. */
@@ -291,10 +462,27 @@ export function addEvent(e: Omit<Notice, "id" | "at" | "seen" | "emailed">): Not
   return full;
 }
 
-export const allEvents = (): Notice[] => events;
+/** What the person sees: everything they have not cleared. */
+export const allEvents = (): Notice[] => events.filter((e) => !e.hidden);
 
-/** Whether this exact condition is already sitting unresolved in the list. */
+/**
+ * Whether this exact condition has already been reported and not gone away —
+ * cleared from view or not.
+ */
 export const hasActive = (key: string): boolean => events.some((e) => e.key === key);
+
+/** Notices still owed a delivery. */
+export const pendingEvents = (): Notice[] => events.filter((e) => e.pending);
+
+/** Record what is still owed for a notice, or that nothing is. */
+export function setPending(id: string, pending: PendingDelivery | null): void {
+  events = events.map((e) => {
+    if (e.id !== id) return e;
+    const { pending: _was, ...rest } = e;
+    return pending ? { ...rest, pending } : rest;
+  });
+  saveEvents();
+}
 
 /** Forget a condition so that, if it happens again, it is reported again. */
 export function clearKey(key: string): void {
@@ -302,6 +490,33 @@ export function clearKey(key: string): void {
   events = events.filter((e) => e.key !== key);
   if (events.length !== before) saveEvents();
 }
+
+/**
+ * A condition has gone away. Forget it — except what is still owed a
+ * delivery, which is kept, marked as over, and handed back to be sent.
+ */
+export function resolveKey(key: string, now = Date.now()): Notice[] {
+  if (!events.some((e) => e.key === key)) return [];
+  const owed: Notice[] = [];
+  events = events.flatMap((e) => {
+    if (e.key !== key) return [e];
+    if (!e.pending) return [];
+    // A key of its own: `hasActive(key)` must be false again, or a second
+    // outage would be taken for the first and never reported.
+    const kept: Notice = { ...e, key: `${e.key}#over-${e.id}`, resolvedAt: now };
+    owed.push(kept);
+    return [kept];
+  });
+  saveEvents();
+  return owed;
+}
+
+/** Keys currently on record that start with `prefix`. */
+export const keysWithPrefix = (prefix: string): string[] => [
+  ...new Set(events.filter((e) => e.key.startsWith(prefix)).map((e) => e.key)),
+];
+
+export const eventById = (id: string): Notice | undefined => events.find((e) => e.id === id);
 
 export function markSeen(): void {
   events = events.map((e) => ({ ...e, seen: true }));
@@ -313,7 +528,16 @@ export function markEmailed(id: string): void {
   saveEvents();
 }
 
+/**
+ * Clear the list. Hidden, not forgotten: see `hidden` above.
+ *
+ * Anything still owed a delivery is no longer owed it — somebody who has just
+ * cleared a notice does not want it arriving on their phone an hour later.
+ */
 export function clearEvents(): void {
-  events = [];
+  events = events.map((e) => {
+    const { pending: _was, ...rest } = e;
+    return { ...rest, seen: true, hidden: true };
+  });
   saveEvents();
 }

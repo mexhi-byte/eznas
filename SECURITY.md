@@ -13,6 +13,18 @@ Use GitHub's private reporting — the **Security** tab on this repository, then
 _Report a vulnerability_. That opens a private thread visible only to the
 maintainers.
 
+If there is no _Report a vulnerability_ button — it is a repository setting,
+and it has been off before — email instead:
+
+<!-- TODO(owner): replace with a real mailbox before the next release. -->
+
+**security@&lt;your-domain&gt;** _(placeholder: the maintainer has not published an
+address yet)_
+
+Until that line names a real mailbox, and if the button is missing, open a
+public issue that says only "I have a security report, how do I send it?" —
+with no details — and you will be given a private route.
+
 Include what you were running (version, bare metal or VM, how you installed),
 what you did, and what happened. A proof of concept is welcome but not
 required; a clear description of the mechanism is worth more than an exploit.
@@ -53,3 +65,16 @@ be told so rather than left waiting.
 - **The NAS certificate is pinned** by fingerprint on first connect. A
   certificate change is treated as a failure rather than a prompt.
 - **The shell is admin-only** and gated on the server, not in the browser.
+- **The container runs with almost nothing.** It starts as root only to hand
+  its data folder to an unprivileged user, with four capabilities for that
+  (`CHOWN`, `DAC_OVERRIDE`, `SETUID`, `SETGID`), then runs the console as that
+  user with none, `no-new-privileges`, and a read-only root filesystem. The
+  code in the image is root-owned; the console cannot rewrite itself.
+- **Releases are built in two steps.** The job that installs dependencies and
+  runs their code holds a read-only token. The job that can publish runs no
+  npm. Actions are pinned by commit, and the base image by digest.
+- **The published image is signed** with cosign using Sigstore keyless OIDC
+  from the release after 1.1.0 onwards, and an SPDX SBOM is attested to the same digest. The
+  certificate ties the signature to this repository and the release workflow,
+  so verification refuses images from any other source. The README shows how
+  to verify a tag before pulling.

@@ -32,10 +32,14 @@ describe("uploadForm", () => {
     expect(contentType).toBe(`multipart/form-data; boundary=${B}`);
   });
 
-  it("refuses a filename containing a quote", () => {
-    // An unescaped quote ends the filename parameter early and lets the rest of
-    // the name be read as further header parameters.
-    expect(() => uploadForm(B, '/mnt/tank/a".txt', 'a".txt', 5)).toThrow(/name/i);
+  it("escapes a quote in a filename so it cannot end the header parameter", () => {
+    // A quote is a legal name and people use it. Written as %22, the way a
+    // browser writes it, it stays inside the filename parameter; the path in
+    // the data part carries the real name.
+    const form = uploadForm(B, '/mnt/tank/a".txt', 'a"; x="y.txt', 5);
+    const head = form.prologue.toString("utf8");
+    expect(head).toContain('filename="a%22; x=%22y.txt"');
+    expect(head).toContain(JSON.stringify('/mnt/tank/a".txt'));
   });
 
   it("refuses a filename containing a newline", () => {

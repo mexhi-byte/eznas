@@ -1,11 +1,19 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { dataFile } from "./paths.js";
-import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import {
+  createReadStream,
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+} from "node:fs";
 import { join, extname, basename } from "node:path";
 import { pipeline } from "node:stream/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { request } from "node:https";
-import { connectPinned, httpBase } from "./pinned.js";
+import { connectPinned, httpBase, requestFor } from "./pinned.js";
 import type { TrueNas } from "./truenas.js";
 import type { Connection } from "./store.js";
 import { contentDisposition } from "./http.js";
@@ -99,8 +107,16 @@ export const contentType = (name: string): string => TYPES[extname(name).toLower
 
 /* ------------------------------------------------------------------- cache */
 
-const cachePath = (connId: string, path: string): string =>
-  join(CACHE_DIR, createHash("sha256").update(`${connId}:${path}`).digest("hex"));
+/**
+ * Keyed on what the file is, not only where it is. A file replaced by another
+ * of the same length used to be served from the old copy for as long as it
+ * stayed cached, because size was the only thing compared.
+ */
+const cachePath = (connId: string, path: string, version = ""): string =>
+  join(CACHE_DIR, createHash("sha256").update(`${connId}:${path}:${version}`).digest("hex"));
+
+/** Copies under way, by cache file. A second request for the same file waits for the first. */
+const copying = new Map<string, Promise<void>>();
 
 /**
  * Evict oldest-touched entries until the cache fits.
@@ -166,7 +182,7 @@ function fetchFromNas(nas: TrueNas, conn: Connection, path: string): Promise<Inc
     ([urlPath, socket]) =>
       new Promise<IncomingMessage>((resolve, reject) => {
         const base = httpBase(conn);
-        const req = request(
+        const req = requestFor(conn)(
           {
             protocol: base.protocol,
             hostname: base.hostname,
@@ -208,6 +224,16 @@ export async function streamThrough(
 ): Promise<void> {
   const upstream = await fetchFromNas(nas, conn, path);
   const name = basename(path);
+  /*
+   * A file is somebody's data, not one of this console's pages. Opened in a
+   * tab of its own — an SVG is a document, and documents run scripts — it is
+   * given no origin and nothing it may load. PDFs are left out: the browser's
+   * own viewer does not start inside a sandbox, and it is the one kind shown
+   * in a frame.
+   */
+  if (kindOf(name) !== "pdf") {
+    res.setHeader("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox");
+  }
   res.writeHead(200, {
     "content-type": contentType(name),
     // inline so the browser renders it; attachment when it was asked for.
@@ -231,8 +257,10 @@ export async function streamMedia(
   size: number,
   range: string | undefined,
   res: ServerResponse,
+  /** Anything that changes when the file does — its modification time. */
+  version = "",
 ): Promise<void> {
-  const local = cachePath(conn.id, path);
+  const local = cachePath(conn.id, path, `${size}:${version}`);
 
   if (!existsSync(local) || statSync(local).size !== size) {
     if (size > MAX_CACHE_FILE) {
@@ -245,24 +273,22 @@ export async function streamMedia(
       );
       return;
     }
-    mkdirSync(CACHE_DIR, { recursive: true });
-    const upstream = await fetchFromNas(nas, conn, path);
-    const tmp = `${local}.part`;
-    try {
-      await pipeline(upstream, createWriteStream(tmp));
-      // Renamed only once complete, so an interrupted copy is never mistaken
-      // for a cached file.
-      const { renameSync } = await import("node:fs");
-      renameSync(tmp, local);
-    } catch (e) {
-      try {
-        unlinkSync(tmp);
-      } catch {
-        /* nothing to clean */
-      }
-      throw e;
+    /*
+     * One copy per file, however many requests want it.
+     *
+     * A browser opens two connections for a video as a matter of course — one
+     * for the start, one for the index at the end. Both used to start a copy
+     * into the same ".part" file: two writers interleaving into one file, one
+     * of them failing on the rename, the other able to serve what the first
+     * had half written. The second request now waits for the first, and each
+     * copy writes to a name of its own.
+     */
+    let copy = copying.get(local);
+    if (!copy) {
+      copy = fill(nas, conn, path, local, size).finally(() => copying.delete(local));
+      copying.set(local, copy);
     }
-    evict();
+    await copy;
   }
 
   const stat = statSync(local);
@@ -296,6 +322,28 @@ export async function streamMedia(
     "cache-control": "private, max-age=3600",
   });
   await pipeline(createReadStream(local), res);
+}
+
+async function fill(nas: TrueNas, conn: Connection, path: string, local: string, size: number): Promise<void> {
+  mkdirSync(CACHE_DIR, { recursive: true });
+  const upstream = await fetchFromNas(nas, conn, path);
+  const tmp = `${local}.${randomBytes(6).toString("hex")}.part`;
+  try {
+    await pipeline(upstream, createWriteStream(tmp));
+    // A copy that came up short is not the file. Renamed only once complete
+    // and the right length, so an interrupted one is never served.
+    const got = statSync(tmp).size;
+    if (got !== size) throw new Error(`the NAS sent ${got} bytes of a ${size}-byte file`);
+    renameSync(tmp, local);
+  } catch (e) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      /* nothing to clean */
+    }
+    throw e;
+  }
+  evict();
 }
 
 export function cacheStats(): { files: number; bytes: number } {

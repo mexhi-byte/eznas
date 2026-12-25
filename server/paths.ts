@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, renameSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 /**
@@ -46,8 +46,55 @@ export function dataFile(envName: string, filename: string): string {
  * filesystem this runs on.
  */
 export function writeState(file: string, contents: string | Buffer): void {
+  // A restore has replaced the files on disk and the process is about to
+  // exit. Anything still in memory is the *old* state; writing it now would
+  // put it back over what was just restored.
+  if (frozen) return;
+  writeStateNow(file, contents);
+}
+
+/** The write itself, for the one caller that must get through a freeze: the restore. */
+export function writeStateNow(file: string, contents: string | Buffer): void {
   mkdirSync(dirname(file), { recursive: true });
   const tmp = `${file}.tmp-${process.pid}`;
-  writeFileSync(tmp, contents, { mode: 0o600 });
+  const fd = openSync(tmp, "w", 0o600);
+  try {
+    writeSync(fd, typeof contents === "string" ? Buffer.from(contents, "utf8") : contents);
+    // Without this the rename can reach the disk before the bytes do, and a
+    // power cut leaves the new name pointing at an empty file — the very
+    // thing the rename was meant to rule out.
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
   renameSync(tmp, file);
+}
+
+let frozen = false;
+
+/** Stop every later state write. Used once a restore has been written, until the process exits. */
+export function freezeState(): void {
+  frozen = true;
+}
+
+/** Only tests should call this. */
+export function thawStateForTests(): void {
+  frozen = false;
+}
+
+/**
+ * Keep a copy of a state file that could not be read, and say where it went.
+ *
+ * Starting empty after a parse error means the next save writes over the
+ * file — and a file one stray byte away from readable, holding every server
+ * or every account, is then gone for good.
+ */
+export function keepAside(file: string): string | null {
+  const aside = `${file}.unreadable-${Date.now()}`;
+  try {
+    copyFileSync(file, aside);
+    return aside;
+  } catch {
+    return null;
+  }
 }

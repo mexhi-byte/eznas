@@ -4,6 +4,9 @@
 # by a machine rather than by someone reading a diff and remembering to run the
 # suite. Typechecks are separate steps from tests because they fail for
 # different reasons and a combined step hides which.
+#
+# Actions are pinned by commit, with the version beside it: a tag can be moved
+# to different code, a commit cannot. Dependabot keeps both in step.
 name: CI
 
 on:
@@ -18,9 +21,9 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           # 22 is the floor: the server uses node:test-free ESM with NodeNext
           # resolution and native fetch throughout.
@@ -48,7 +51,7 @@ jobs:
 
       # The list of files nothing exercises, kept for a fortnight so a
       # reviewer can open it from the run rather than reproducing it locally.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage
           path: coverage/lcov.info
@@ -66,8 +69,8 @@ jobs:
   browser:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -75,7 +78,7 @@ jobs:
       - run: npm run build
       - run: npx playwright install --with-deps chromium
       - run: npm run e2e
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
           name: playwright-report

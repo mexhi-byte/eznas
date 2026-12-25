@@ -1,8 +1,9 @@
 import { useState } from "react";
-import { del, post, useResource } from "./api";
+import { del, post, put, useResource } from "./api";
 import { Empty, ErrorBanner, Icons, Loading, Pill } from "./components";
 import { AppDetailsModal } from "./app-details";
 import { DangerConfirm, JobProgress } from "./ui";
+import { AskFirst, httpUrl, trackJob, untrackJob, useTrackedJobs } from "./c2-extras";
 import { AppConfigModal } from "./app-config";
 import { AppConsoleModal } from "./app-console";
 
@@ -24,7 +25,10 @@ interface App {
 }
 
 /** The app's own web interface, if it published one. */
-const portalOf = (a: App): string | undefined => Object.values(a.portals ?? {})[0];
+const portalOf = (a: App): string | undefined =>
+  Object.values(a.portals ?? {})
+    .map(httpUrl)
+    .find(Boolean);
 
 /**
  * A stable colour for an app with no logo. Hashed from the name, so adding an
@@ -57,6 +61,58 @@ function AppIcon({ app }: { app: App }) {
   );
 }
 
+/**
+ * A fresh NAS has no pool chosen for apps, and every install fails until one
+ * is. Shown only then; choosing takes the NAS about a minute.
+ */
+function AppsPoolNotice() {
+  const { data, reload } = useResource<{ pool: string | null; pools: string[] }>("/api/apps/pool", 60_000);
+  const [pool, setPool] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  if (!data || data.pool) return null;
+  const chosen = pool || data.pools[0] || "";
+  async function choose() {
+    setBusy(true);
+    setProblem(null);
+    try {
+      await put("/api/apps/pool", { pool: chosen });
+      // The NAS sets Docker up in the background; look again until it has.
+      for (let i = 0; i < 30; i++) {
+        await new Promise((r) => setTimeout(r, 4000));
+        reload();
+      }
+    } catch (e) {
+      setProblem(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="card" style={{ padding: 16, marginBottom: 16 }}>
+      <strong>Apps need somewhere to live</strong>
+      <div className="page-sub" style={{ margin: "4px 0 10px" }}>
+        {data.pools.length
+          ? "No pool has been chosen for apps yet, so nothing can be installed. Pick the pool apps should keep their data on."
+          : "Apps keep their data on a pool, and this server has none yet. Create a pool first."}
+      </div>
+      {problem && <ErrorBanner>{problem}</ErrorBanner>}
+      {data.pools.length > 0 && (
+        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <select value={chosen} onChange={(e) => setPool(e.target.value)} disabled={busy} aria-label="Pool for apps">
+            {data.pools.map((p) => (
+              <option key={p}>{p}</option>
+            ))}
+          </select>
+          <button className="btn primary" disabled={busy} onClick={() => void choose()}>
+            {busy ? "Setting up…" : `Use ${chosen} for apps`}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function AppsPage({ admin = true }: { admin?: boolean }) {
   const { data, error, loading, reload } = useResource<App[]>("/api/apps", 10_000);
   const [busy, setBusy] = useState<Record<string, string>>({});
@@ -65,30 +121,32 @@ export function AppsPage({ admin = true }: { admin?: boolean }) {
   const [editing, setEditing] = useState<string | null>(null);
   const [detailing, setDetailing] = useState<App | null>(null);
   const [consoleOf, setConsoleOf] = useState<{ app: string; mode: "logs" | "exec" } | null>(null);
-  const [jobs, setJobs] = useState<Array<{ id: number; label: string }>>([]);
-
-  async function upgrade(name: string) {
-    setFailed(null);
-    try {
-      const { jobId } = await post<{ jobId: number }>(`/api/apps/${encodeURIComponent(name)}/upgrade`);
-      setJobs((j) => [...j, { id: jobId, label: `Updating ${name}` }]);
-    } catch (e) {
-      setFailed(e instanceof Error ? e.message : String(e));
-    }
-  }
+  const [upgrading, setUpgrading] = useState<App | null>(null);
+  // Shared with the catalog, so an install started there is still followed here.
+  const jobs = useTrackedJobs();
+  // Which app each running job belongs to, so its buttons stay busy until the
+  // NAS says the job ended rather than for a second and a half.
+  const [working, setWorking] = useState<Record<number, string>>({});
 
   async function act(name: string, action: "start" | "stop" | "restart") {
+    if (busy[name]) return;
     setBusy((b) => ({ ...b, [name]: action }));
     setFailed(null);
+    const release = () => setBusy((b) => ({ ...b, [name]: "" }));
     try {
-      await post(`/api/apps/${encodeURIComponent(name)}/${action}`);
-      // The NAS reports the new state only once the container has actually
-      // moved, so a poll straight away would show the old one.
-      setTimeout(() => void reload(), 1500);
+      const { jobId } = await post<{ jobId: number | null }>(`/api/apps/${encodeURIComponent(name)}/${action}`);
+      if (typeof jobId === "number") {
+        const label = `${action === "stop" ? "Stopping" : action === "start" ? "Starting" : "Restarting"} ${name}`;
+        trackJob(jobId, label);
+        setWorking((w) => ({ ...w, [jobId]: name }));
+        return;
+      }
+      // An older NAS answers once it is done; there is no job to follow.
+      await reload();
+      release();
     } catch (e) {
       setFailed(e instanceof Error ? e.message : String(e));
-    } finally {
-      setTimeout(() => setBusy((b) => ({ ...b, [name]: "" })), 1500);
+      release();
     }
   }
 
@@ -113,13 +171,14 @@ export function AppsPage({ admin = true }: { admin?: boolean }) {
       </div>
 
       {error && <ErrorBanner>{error}</ErrorBanner>}
+      {admin && <AppsPoolNotice />}
       {failed && <ErrorBanner>{failed}</ErrorBanner>}
       {loading && !data && <Loading rows={4} />}
 
       <div className="grid cards">
         {apps.map((a) => {
           const running = a.state === "RUNNING";
-          const working = !!busy[a.name];
+          const isBusy = !!busy[a.name];
           return (
             <div
               key={a.name}
@@ -146,11 +205,14 @@ export function AppsPage({ admin = true }: { admin?: boolean }) {
 
               {(a.updatable || a.ports.length > 0) && (
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                  {a.updatable && (
-                    <button className="pill warn" style={{ cursor: "pointer" }} onClick={() => void upgrade(a.name)}>
-                      update available — install
-                    </button>
-                  )}
+                  {a.updatable &&
+                    (admin ? (
+                      <button className="pill warn" style={{ cursor: "pointer" }} onClick={() => setUpgrading(a)}>
+                        update available — install
+                      </button>
+                    ) : (
+                      <span className="pill warn">update available</span>
+                    ))}
                   {/* A port you can open. Deliberately still a chip and not a
                       button labelled Open: several of these are databases, and
                       a chip promises far less about what is behind it. */}
@@ -194,9 +256,11 @@ export function AppsPage({ admin = true }: { admin?: boolean }) {
                 <button className="btn" onClick={() => setDetailing(a)}>
                   Details
                 </button>
-                <button className="btn" onClick={() => setEditing(a.name)}>
-                  Settings
-                </button>
+                {admin && (
+                  <button className="btn" onClick={() => setEditing(a.name)}>
+                    Settings
+                  </button>
+                )}
                 {admin && running && (
                   <>
                     <button className="btn" onClick={() => setConsoleOf({ app: a.name, mode: "logs" })}>
@@ -207,23 +271,30 @@ export function AppsPage({ admin = true }: { admin?: boolean }) {
                     </button>
                   </>
                 )}
-                {running ? (
+                {!admin ? null : running ? (
                   <>
-                    <button className="btn" disabled={working} onClick={() => void act(a.name, "restart")}>
+                    <button className="btn" disabled={isBusy} onClick={() => void act(a.name, "restart")}>
                       {busy[a.name] === "restart" ? "Restarting…" : "Restart"}
                     </button>
-                    <button className="btn danger" disabled={working} onClick={() => void act(a.name, "stop")}>
+                    <button className="btn danger" disabled={isBusy} onClick={() => void act(a.name, "stop")}>
                       {busy[a.name] === "stop" ? "Stopping…" : "Stop"}
                     </button>
                   </>
                 ) : (
-                  <button className="btn" disabled={working} onClick={() => void act(a.name, "start")}>
+                  <button className="btn" disabled={isBusy} onClick={() => void act(a.name, "start")}>
                     {busy[a.name] === "start" ? "Starting…" : "Start"}
                   </button>
                 )}
-                <button className="btn danger app-remove" title={`Delete ${a.name}`} onClick={() => setRemoving(a)}>
-                  ✕
-                </button>
+                {admin && (
+                  <button
+                    className="btn danger app-remove"
+                    title={`Delete ${a.name}`}
+                    aria-label={`Delete ${a.name}`}
+                    onClick={() => setRemoving(a)}
+                  >
+                    ✕
+                  </button>
+                )}
               </div>
             </div>
           );
@@ -266,8 +337,7 @@ export function AppsPage({ admin = true }: { admin?: boolean }) {
           name={editing}
           onClose={() => setEditing(null)}
           onSaved={(id, label) => {
-            setJobs((j) => [...j, { id, label }]);
-            setTimeout(() => void reload(), 4000);
+            trackJob(id, label);
           }}
         />
       )}
@@ -282,8 +352,7 @@ export function AppsPage({ admin = true }: { admin?: boolean }) {
             const { jobId } = await del<{ jobId: number }>(`/api/apps/${encodeURIComponent(removing.name)}`, {
               confirm,
             });
-            setJobs((j) => [...j, { id: jobId, label: `Deleting ${removing.name}` }]);
-            setTimeout(() => void reload(), 3000);
+            trackJob(jobId, `Deleting ${removing.name}`);
           }}
           extra={
             <p className="modal-text" style={{ marginTop: 10 }}>
@@ -293,6 +362,24 @@ export function AppsPage({ admin = true }: { admin?: boolean }) {
         />
       )}
 
+      {upgrading && (
+        <AskFirst
+          title={`Update ${upgrading.name}`}
+          subtitle="The app stops while its new version is fetched and started."
+          verb="Update"
+          onCancel={() => setUpgrading(null)}
+          onConfirm={async () => {
+            const { jobId } = await post<{ jobId: number }>(`/api/apps/${encodeURIComponent(upgrading.name)}/upgrade`);
+            trackJob(jobId, `Updating ${upgrading.name}`);
+          }}
+        >
+          <p className="modal-text">
+            {upgrading.title} is at {upgrading.version}. Its settings and data are kept. If the new version does not
+            start, the reason is shown here and the app can be rolled back from TrueNAS.
+          </p>
+        </AskFirst>
+      )}
+
       {!!jobs.length && (
         <div className="job-tray">
           {jobs.map((j) => (
@@ -300,10 +387,17 @@ export function AppsPage({ admin = true }: { admin?: boolean }) {
               key={j.id}
               jobId={j.id}
               label={j.label}
-              onDone={() => {
+              onDone={(done) => {
                 void reload();
-                setTimeout(() => setJobs((all) => all.filter((x) => x.id !== j.id)), 6000);
+                const app = working[j.id];
+                if (app) {
+                  setBusy((b) => ({ ...b, [app]: "" }));
+                  setWorking(({ [j.id]: _gone, ...rest }) => rest);
+                }
+                // A failure stays until somebody has read it.
+                if (done.state === "SUCCESS") setTimeout(() => untrackJob(j.id), 6000);
               }}
+              onDismiss={() => untrackJob(j.id)}
             />
           ))}
         </div>

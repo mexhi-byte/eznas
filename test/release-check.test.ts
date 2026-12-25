@@ -36,10 +36,15 @@ describe("isNewer", () => {
     expect(isNewer("0.4.0.0", "0.4.0")).toBe(false);
   });
 
-  it("ranks a prerelease above its own release, which is why they are filtered", () => {
-    // Documents real behaviour rather than endorsing it: "-beta" parses to 0,
-    // and the trailing number then wins. check() only ever passes stable
-    // releases in, and this test is here so that stays deliberate.
-    expect(isNewer("0.5.0-beta.1", "0.5.0")).toBe(true);
+  it("ranks a release above its own prereleases, so a release candidate is offered the release", () => {
+    // It used to be the other way round: "-rc.1" parsed as two more numbers,
+    // which made 1.1.0-rc.1 newer than 1.1.0 and left anyone running a
+    // candidate there for good.
+    expect(isNewer("0.5.0-beta.1", "0.5.0")).toBe(false);
+    expect(isNewer("1.1.0", "1.1.0-rc.1")).toBe(true);
+    expect(isNewer("1.1.0-rc.2", "1.1.0-rc.1")).toBe(true);
+    expect(isNewer("1.1.0-rc.1", "1.1.0-beta.9")).toBe(true);
+    expect(isNewer("1.1.0-rc.1", "1.0.9")).toBe(true);
+    expect(isNewer("1.1.0-rc.1", "1.1.0-rc.1")).toBe(false);
   });
 });

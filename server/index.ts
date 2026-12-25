@@ -5,16 +5,25 @@ import type { Realtime, TrueNas } from "./truenas.js";
 import * as store from "./store.js";
 import * as settings from "./settings.js";
 import * as watcher from "./monitors.js";
+import * as audit from "./audit.js";
 import { handleUpgrade } from "./shell.js";
-import { clearedCookie, cookieHeader, COOKIE, issue, read as readSessionCookie, readCookie } from "./auth.js";
+import {
+  clearedCookie,
+  cookieHeader,
+  COOKIE,
+  issue,
+  read as readSessionCookie,
+  readCookie,
+  revoke as revokeSession,
+} from "./auth.js";
 import * as accounts from "./accounts.js";
-import { verify as verifyTotp } from "./totp.js";
 import { scopeOf } from "./scopes.js";
 import { CHANNEL, VERSION } from "./version.js";
 
 export { VERSION };
 import {
   acceptableWriteType,
+  AttemptLimiter,
   bodyOf,
   clientAddress,
   json,
@@ -22,8 +31,8 @@ import {
   sameOrigin,
   SECURITY_HEADERS,
   selfServiceWrite,
+  proxyTrust,
   statusForError,
-  trustProxy,
 } from "./http.js";
 import { handleFileRoutes } from "./routes/files.js";
 import { handleShareRoutes } from "./routes/shares.js";
@@ -51,36 +60,36 @@ watcher.start();
 
 /* ------------------------------------------------------------------ helpers */
 
-const attempts = new Map<string, { count: number; until: number }>();
-function tooManyAttempts(ip: string): boolean {
-  const rec = attempts.get(ip);
-  if (!rec) return false;
-  if (Date.now() > rec.until) {
-    attempts.delete(ip);
-    return false;
-  }
-  return rec.count >= 8;
-}
-function noteFailure(ip: string): void {
-  const rec = attempts.get(ip) ?? { count: 0, until: Date.now() + 15 * 60_000 };
-  rec.count += 1;
-  attempts.set(ip, rec);
-}
-// A record was only ever removed when the same address came back. Addresses
-// that fail once and never return — every scanner on the internet — stayed
-// for the life of the process.
+/*
+ * Sign-in is limited by where the attempts come from *and* by who they are
+ * aimed at. By address alone, anyone able to vary their address — or, behind
+ * a proxy, a header — had unlimited guesses at one account, six-digit code
+ * included. The per-account limit is looser, so somebody guessing at "admin"
+ * from elsewhere slows the real owner down rather than locking them out for
+ * long, and it is keyed on the name as typed, known or not, so it says
+ * nothing about which names exist.
+ */
+const byAddress = new AttemptLimiter(8, 15 * 60_000);
+const byAccount = new AttemptLimiter(20, 15 * 60_000);
+/** The names each address has failed against, so one account's success does not excuse guesses at another. */
+const failedNames = new Map<string, Set<string>>();
 setInterval(() => {
-  const now = Date.now();
-  for (const [ip, rec] of attempts) if (now > rec.until) attempts.delete(ip);
+  for (const ip of failedNames.keys()) if (!byAddress.has(ip)) failedNames.delete(ip);
 }, 60_000).unref();
+const accountKey = (username: unknown): string =>
+  String(username ?? "")
+    .trim()
+    .toLowerCase()
+    .slice(0, 64);
 
 /** The session a request carries, if any. */
 const readSession = (req: IncomingMessage) => readSessionCookie(readCookie(req.headers.cookie, COOKIE));
 /** The account a request is signed in as — undefined once its sessions have been ended. */
 const accountFor = (req: IncomingMessage) => accounts.forSession(readSession(req));
 
-const TRUST_PROXY = trustProxy(process.env.TRUST_PROXY);
-const clientIp = (req: IncomingMessage): string => clientAddress(req.headers, req.socket.remoteAddress, TRUST_PROXY);
+const PROXY = proxyTrust(process.env.TRUST_PROXY);
+const TRUST_PROXY = PROXY.trusted;
+const clientIp = (req: IncomingMessage): string => clientAddress(req.headers, req.socket.remoteAddress, PROXY);
 
 /** The NAS this request is about, chosen by ?c= and falling back to the default. */
 function nasFor(url: URL): TrueNas {
@@ -141,14 +150,42 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 
   if (path === "/api/login" && method === "POST") {
     const ip = clientIp(req);
-    if (tooManyAttempts(ip)) {
+    if (byAddress.blocked(ip)) {
       json(res, 429, { error: "Too many attempts. Try again in a few minutes." });
       return true;
     }
     const body = await bodyOf(req);
+    const name = accountKey(body.username);
+    // For the audit line: a sign-in arrives with no session, so without this
+    // the log said somebody signed in (or failed to) and never who.
+    (res as { auditName?: string }).auditName = String(name)
+      .replace(/[^\x20-\x7e]/g, "?")
+      .slice(0, 64);
+    if (byAccount.blocked(name)) {
+      json(res, 429, { error: "Too many attempts. Try again in a few minutes." });
+      return true;
+    }
+    const failed = (): void => {
+      // Both, always: a wrong password and a wrong code are the same kind of
+      // guess, and one counter that a right password reset would let the
+      // second factor be guessed at without limit.
+      const lockedAddress = byAddress.fail(ip);
+      const lockedAccount = byAccount.fail(name);
+      if (failedNames.size < 50_000) failedNames.set(ip, (failedNames.get(ip) ?? new Set()).add(name));
+      if (lockedAddress || lockedAccount) {
+        audit.note(
+          "login-locked",
+          null,
+          lockedAccount
+            ? `sign-in to "${name}" paused after repeated failures`
+            : `sign-in from ${ip} paused after repeated failures`,
+          { method, path, status: 429 },
+        );
+      }
+    };
     const account = accounts.authenticate(String(body.username ?? ""), String(body.password ?? ""));
     if (!account) {
-      noteFailure(ip);
+      failed();
       // One message for both halves, so this cannot be used to find out which
       // usernames exist.
       json(res, 401, { error: "That username and password do not match." });
@@ -163,16 +200,28 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
         json(res, 401, { error: "Enter the code from your authenticator app.", mfaRequired: true });
         return true;
       }
-      const secret = accounts.mfaSecret(account);
-      const ok = (secret && verifyTotp(secret, code)) || accounts.consumeRecovery(account.id, code);
-      if (!ok) {
-        noteFailure(ip);
+      /*
+       * A code is used up when it is accepted, and a recovery code is tried
+       * whenever the authenticator code is not right — including when the
+       * authenticator's secret can no longer be read at all, which used to
+       * throw before the recovery codes were looked at.
+       */
+      if (!accounts.checkSecondFactor(account.id, code)) {
+        failed();
         json(res, 401, { error: "That code is not right.", mfaRequired: true });
         return true;
       }
     }
 
-    attempts.delete(ip);
+    // This account's own count, and this address's — but only if the address
+    // was not also busy failing at somebody else: signing in as yourself
+    // between guesses at the administrator must not wipe the slate.
+    byAccount.clear(name);
+    const others = [...(failedNames.get(ip) ?? [])].filter((n) => n !== name);
+    if (!others.length) {
+      byAddress.clear(ip);
+      failedNames.delete(ip);
+    }
     accounts.touch(account.id);
     json(
       res,
@@ -189,6 +238,9 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
   }
 
   if (path === "/api/logout" && method === "POST") {
+    // Ended here, not just forgotten by the browser: a copy of the cookie
+    // stops working too.
+    revokeSession(readCookie(req.headers.cookie, COOKIE));
     json(res, 200, { ok: true }, { "set-cookie": clearedCookie(reachedOverHttps(req.headers, TRUST_PROXY)) });
     return true;
   }
@@ -225,7 +277,13 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
    * an otherwise blank page is harder to act on than one on the page it
    * belongs to.
    */
-  if (me.mustChangePassword && method !== "GET" && !(path === `/api/accounts/${me.id}` && method === "PUT")) {
+  if (
+    me.mustChangePassword &&
+    // Reads are allowed, except the one read that hands over everything: the
+    // backup, with every key and hash in it.
+    (method !== "GET" || path === "/api/console/export") &&
+    !(path === `/api/accounts/${me.id}` && method === "PUT")
+  ) {
     json(res, 403, {
       error: "Change the password this console generated before doing anything else with it.",
       mustChangePassword: true,
@@ -252,11 +310,39 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       "x-accel-buffering": "no",
     });
     const send = (r: Realtime) => res.write(`data: ${JSON.stringify(r)}\n\n`);
-    if (nas.realtime) send(nas.realtime);
-    const off = nas.onRealtime(send);
+    /*
+     * Subscribed to whichever client is current for this server, and moved
+     * when that changes. Editing a connection closes its client and makes a
+     * new one; the stream used to stay on the closed one, receiving nothing
+     * but its own pings, and the page showed frozen figures until reloaded.
+     */
+    const connId = store.get(url.searchParams.get("c"))?.id;
+    let off: () => void = () => undefined;
+    const subscribe = (client: TrueNas): void => {
+      off();
+      if (client.realtime) send(client.realtime);
+      off = client.onRealtime(send);
+    };
+    subscribe(nas);
+    const offReplaced = store.onClientReplaced((id) => {
+      if (id !== connId) return;
+      const conn = store.get(id);
+      // Removed altogether: nothing more will come, so let the browser know
+      // by ending the stream rather than leaving it open and silent.
+      if (!conn || conn.id !== id) {
+        res.end();
+        return;
+      }
+      try {
+        subscribe(store.clientFor(conn));
+      } catch {
+        res.end();
+      }
+    });
     const beat = setInterval(() => res.write(": ping\n\n"), 20_000);
     req.on("close", () => {
       off();
+      offReplaced();
       clearInterval(beat);
     });
     return true;
@@ -332,9 +418,59 @@ async function serveStatic(url: URL, res: ServerResponse): Promise<void> {
 
 /* -------------------------------------------------------------------- serve */
 
+/**
+ * The URL a request is for, or null when it is not one.
+ *
+ * `new URL("//", "http://host")` throws. So does any request whose Host header
+ * has a space in it. This ran outside the handler's try, in an async function,
+ * so the throw became an unhandled rejection and ended the process: one
+ * request, from anyone who could reach the port, signed in or not.
+ */
+function requestUrl(req: IncomingMessage): URL | null {
+  try {
+    // The Host header is not needed to route anything — only the path and the
+    // query are read — so a fixed base keeps a malformed one out of it.
+    const raw = req.url ?? "/";
+    return new URL(raw.startsWith("/") ? raw.replace(/^\/{2,}/, "/") : raw, "http://console.invalid");
+  } catch {
+    return null;
+  }
+}
+
 const server = createServer(async (req, res) => {
-  const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+  const url = requestUrl(req);
+  if (!url) {
+    res.writeHead(400, { "content-type": "text/plain", connection: "close" });
+    res.end("Bad request");
+    return;
+  }
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) res.setHeader(name, value);
+
+  /*
+   * Audit log, attached before the route runs so the response status at close
+   * is the one the user got — a refused viewer write is a 403, a bad confirm
+   * is a 400, a destroyed pool is a 200. Reads are not recorded: the point is
+   * "who changed what", not "who looked at what", and the log would fill with
+   * sidebar polling in a week. The session is read from the request cookie, so
+   * /api/login has no account attached — the request had none when it
+   * arrived — and carries the name that was tried instead.
+   */
+  const method = req.method ?? "GET";
+  if (url.pathname.startsWith("/api/") && method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+    const session = readSession(req);
+    const who = session ? accounts.byId(session.accountId) : undefined;
+    res.on("close", () => {
+      audit.log({
+        ts: Date.now(),
+        accountId: who?.id ?? null,
+        username: who?.username ?? (res as { auditName?: string }).auditName ?? null,
+        method,
+        path: url.pathname,
+        status: res.statusCode,
+      });
+    });
+  }
+
   try {
     if (await handleApi(req, res, url)) return;
     await serveStatic(url, res);
@@ -365,8 +501,37 @@ const server = createServer(async (req, res) => {
 });
 
 server.on("upgrade", (req, socket, head) => {
-  if (handleUpgrade(req, socket, head)) return;
+  // Its own try: an upgrade handler that throws is the same unhandled
+  // exception as a request handler that does, and the same end of the process.
+  try {
+    if (!requestUrl(req)) {
+      socket.destroy();
+      return;
+    }
+    if (handleUpgrade(req, socket, head)) return;
+  } catch (e) {
+    console.error("[shell] upgrade refused:", e instanceof Error ? e.message : e);
+  }
   socket.destroy();
+});
+
+// A client that sends something that is not HTTP at all.
+server.on("clientError", (_e, socket) => {
+  if (socket.writable) socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+  else socket.destroy();
+});
+
+/*
+ * The last line of defence, not the first. Each handler above catches its
+ * own errors; these are for the one nobody thought of. A console that manages
+ * a NAS should log an unexpected error and keep answering — the alternative
+ * is that any single bug, anywhere, is a way to switch it off.
+ */
+process.on("unhandledRejection", (reason) => {
+  console.error("[eznas] unhandled rejection:", reason instanceof Error ? (reason.stack ?? reason.message) : reason);
+});
+process.on("uncaughtException", (e) => {
+  console.error("[eznas] uncaught exception:", e.stack ?? e.message);
 });
 
 server.listen(PORT, () => console.log(`[eznas] ${VERSION} listening on :${PORT}`));

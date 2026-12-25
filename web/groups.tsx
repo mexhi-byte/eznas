@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { del, get, post, put, useResource } from "./api";
 import { Card, Empty, ErrorBanner, Loading } from "./components";
 import { DangerConfirm, Field, Input, Modal, Toggle, useSubmit } from "./ui";
+import { useIsAdmin } from "./role";
 
 /**
  * The household's groups: who is in them, and what deleting one would break.
@@ -41,6 +42,7 @@ export function GroupsPage() {
   const { data: users } = useResource<Member[]>("/api/users?builtin=0", 0);
   const [editing, setEditing] = useState<Group | "new" | null>(null);
   const [removing, setRemoving] = useState<Group | null>(null);
+  const admin = useIsAdmin();
 
   const groups = (data ?? []).filter((g) => showBuiltin || !g.builtin).sort((a, b) => a.name.localeCompare(b.name));
   const nameOf = (id: number) => users?.find((u) => u.id === id)?.username ?? `#${id}`;
@@ -54,13 +56,15 @@ export function GroupsPage() {
         </div>
         <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
           <Toggle checked={showBuiltin} onChange={setShowBuiltin} label="Show built-in" />
-          <button
-            className="btn primary"
-            style={{ flex: "none", padding: "8px 16px" }}
-            onClick={() => setEditing("new")}
-          >
-            Add group
-          </button>
+          {admin && (
+            <button
+              className="btn primary"
+              style={{ flex: "none", padding: "8px 16px" }}
+              onClick={() => setEditing("new")}
+            >
+              Add group
+            </button>
+          )}
         </div>
       </div>
 
@@ -97,12 +101,16 @@ export function GroupsPage() {
                     </td>
                     <td>{g.smb === false ? "no" : "yes"}</td>
                     <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
-                      <button className="btn small" onClick={() => setEditing(g)} disabled={g.builtin}>
-                        Edit
-                      </button>{" "}
-                      <button className="btn small danger" onClick={() => setRemoving(g)} disabled={g.builtin}>
-                        Delete
-                      </button>
+                      {admin && (
+                        <>
+                          <button className="btn small" onClick={() => setEditing(g)} disabled={g.builtin}>
+                            Edit
+                          </button>{" "}
+                          <button className="btn small danger" onClick={() => setRemoving(g)} disabled={g.builtin}>
+                            Delete
+                          </button>
+                        </>
+                      )}
                     </td>
                   </tr>
                 ))}

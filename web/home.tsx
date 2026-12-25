@@ -1,4 +1,7 @@
 import { useState } from "react";
+import { useIsAdmin } from "./role";
+import { httpUrl } from "./c2-extras";
+import { forecastLine, type PoolForecast } from "./confirm-extras";
 import { bytes, duration, post, put, rate, useRealtime, useResource, when } from "./api";
 import { Empty, ErrorBanner, Loading, Sparkline } from "./components";
 import { describeSchedule, type Safety } from "./safety";
@@ -83,6 +86,7 @@ export function HomePage({ go }: { go: Go }) {
   const [renaming, setRenaming] = useState<string | "server" | null>(null);
   const [action, setAction] = useState<"share" | "scan" | "setup" | null>(null);
   const [jobs, setJobs] = useState<Array<{ id: number; label: string }>>([]);
+  const admin = useIsAdmin();
 
   const names = settings?.names ?? { server: "", pools: {} };
   const serverName = names.server || data?.system.hostname || "My home server";
@@ -90,11 +94,35 @@ export function HomePage({ go }: { go: Go }) {
   // Boot pool excluded: it is the NAS's own root filesystem, it is never where
   // anyone's files are, and counting it makes the household total wrong.
   const pools = (data?.pools ?? []).filter((p) => p.name !== "boot-pool");
+  // Where each pool is heading. Slow to change, so asked for rarely; and Home
+  // is complete without it, so a failure here shows nothing at all.
+  const { data: forecasts } = useResource<PoolForecast[]>("/api/storage/forecast", 600_000);
   const size = pools.reduce((s, p) => s + p.size, 0);
   const used = pools.reduce((s, p) => s + p.allocated, 0);
   const usedPct = size ? (used / size) * 100 : 0;
   const allHealthy = pools.every((p) => p.healthy);
   const critical = alerts?.filter((a) => ["CRITICAL", "ERROR", "ALERT", "EMERGENCY"].includes(a.level)) ?? [];
+  /*
+   * What the dot may claim. With nothing read yet `pools` is empty and "every
+   * pool is healthy" is true of an empty list — which painted the server green
+   * before it had answered, and kept it green while it could not be reached.
+   */
+  const state: "wait" | "down" | "ok" | "warn" | "bad" = !data
+    ? error
+      ? "down"
+      : "wait"
+    : critical.length
+      ? "bad"
+      : allHealthy
+        ? "ok"
+        : "warn";
+  const stateWord = {
+    wait: "Reading the server",
+    down: "The server is not answering",
+    ok: "Healthy",
+    warn: "Needs attention",
+    bad: "Has a problem",
+  }[state];
 
   const cpu = now?.cpu?.cpu?.usage ?? 0;
   const mem = now?.memory;
@@ -104,15 +132,25 @@ export function HomePage({ go }: { go: Go }) {
   const nics = Object.values(now?.interfaces ?? {});
   const rx = nics.reduce((s, n) => s + n.received_bytes_rate, 0);
   const tx = nics.reduce((s, n) => s + n.sent_bytes_rate, 0);
+  const diskRead = now?.disks?.read_bytes ?? 0;
+  const diskWrite = now?.disks?.write_bytes ?? 0;
+  // The live feed keeps its own last minute of processor, memory and network.
+  // The drives' is kept here, a reading added as each one arrives.
+  const [drives, setDrives] = useState<{ at: typeof now; line: number[] }>({ at: null, line: [] });
+  if (now?.disks && drives.at !== now) setDrives({ at: now, line: [...drives.line.slice(-59), diskRead + diskWrite] });
 
   return (
     <>
       <div className="hero">
         <div className="hero-title">
-          <span className={`hero-dot ${allHealthy && !critical.length ? "ok" : critical.length ? "bad" : "warn"}`} />
-          <button className="hero-name" onClick={() => setRenaming("server")} title="Give this server a name">
-            {serverName}
-          </button>
+          <span className={`hero-dot ${state}`} role="img" aria-label={stateWord} title={stateWord} />
+          {admin ? (
+            <button className="hero-name" onClick={() => setRenaming("server")} title="Give this server a name">
+              {serverName}
+            </button>
+          ) : (
+            <span className="hero-name">{serverName}</span>
+          )}
           <span className={`pill ${live ? "ok" : "mute"}`}>
             <i className={`dot ${live ? "live" : ""}`} />
             {live ? "live" : "reconnecting"}
@@ -120,19 +158,26 @@ export function HomePage({ go }: { go: Go }) {
         </div>
         <div className="hero-right">
           <div className="hero-stat">
-            <b>{usedPct.toFixed(0)}%</b>
-            <span>of {bytes(size)} used</span>
+            <b>{data ? `${usedPct.toFixed(0)}%` : "—"}</b>
+            <span>{data ? `of ${bytes(size)} used` : "not read yet"}</span>
           </div>
         </div>
         <div className="hero-sub">
           {data ? (
             <>
-              {allHealthy ? "Everything is healthy" : "A pool needs attention"} ·{" "}
+              {critical.length
+                ? `${critical.length} serious alert${critical.length === 1 ? "" : "s"}`
+                : allHealthy
+                  ? "Everything is healthy"
+                  : "A pool needs attention"}{" "}
+              ·{" "}
               <button className="inline-link" onClick={() => go("drives", "map")}>
                 {data.disks} drives
               </button>{" "}
               · up {duration(data.system.uptime)} · TrueNAS {data.system.version}
             </>
+          ) : error ? (
+            "The server is not answering. What is shown below may be out of date."
           ) : (
             "Reading the server…"
           )}
@@ -141,36 +186,38 @@ export function HomePage({ go }: { go: Go }) {
 
       {error && <ErrorBanner>{error}</ErrorBanner>}
 
-      <UpdateBanner onStarted={(id, label) => setJobs((j) => [...j, { id, label }])} />
+      {admin && <UpdateBanner onStarted={(id, label) => setJobs((j) => [...j, { id, label }])} />}
 
-      <Section title="What would you like to do?">
-        <div className="launchers">
-          <Launcher
-            emoji="📁"
-            title="Create a share"
-            sub="Put a folder on the network"
-            onClick={() => setAction("share")}
-          />
-          <Launcher
-            emoji="🐳"
-            title="Install an app"
-            sub="Plex, Nextcloud, and the rest"
-            onClick={() => go("apps", "catalog")}
-          />
-          <Launcher
-            emoji="🧭"
-            title="Set up this NAS"
-            sub="Pool, folders, people, shares, protection"
-            onClick={() => setAction("setup")}
-          />
-          <Launcher
-            emoji="🛡️"
-            title="Check the drives"
-            sub="Verify every byte on a pool"
-            onClick={() => setAction("scan")}
-          />
-        </div>
-      </Section>
+      {admin && (
+        <Section title="What would you like to do?">
+          <div className="launchers">
+            <Launcher
+              emoji="📁"
+              title="Create a share"
+              sub="Put a folder on the network"
+              onClick={() => setAction("share")}
+            />
+            <Launcher
+              emoji="🐳"
+              title="Install an app"
+              sub="Plex, Nextcloud, and the rest"
+              onClick={() => go("apps", "catalog")}
+            />
+            <Launcher
+              emoji="🧭"
+              title="Set up this NAS"
+              sub="Pool, folders, people, shares, protection"
+              onClick={() => setAction("setup")}
+            />
+            <Launcher
+              emoji="🛡️"
+              title="Check the drives"
+              sub="Verify every byte on a pool"
+              onClick={() => setAction("scan")}
+            />
+          </div>
+        </Section>
+      )}
 
       <Section title="Your storage" hint="Click a pool to browse its files">
         {loading && !data ? (
@@ -182,8 +229,9 @@ export function HomePage({ go }: { go: Go }) {
                 key={p.name}
                 pool={p}
                 nick={names.pools[p.name]}
+                forecast={forecasts?.find((f) => f.pool === p.name)}
                 onOpen={() => go("files")}
-                onRename={() => setRenaming(p.name)}
+                onRename={admin ? () => setRenaming(p.name) : undefined}
               />
             ))}
           </div>
@@ -216,11 +264,22 @@ export function HomePage({ go }: { go: Go }) {
             label="Network"
             metric="network"
             unit="rate"
-            value={rate(rx + tx)}
+            value={`↓ ${rate(rx)} · ↑ ${rate(tx)}`}
             verdict={rx + tx > 1024 ** 2 ? "Moving data right now." : "Quiet."}
             points={history.rx}
             color="#8b7bf5"
-            foot={`${rate(rx)} in · ${rate(tx)} out`}
+            foot="received ↓ and sent ↑, all interfaces"
+          />
+          <HealthCard
+            label="Drives"
+            metric="disk"
+            unit="rate"
+            marks={["read", "written"]}
+            value={`${rate(diskRead)} read · ${rate(diskWrite)} written`}
+            verdict={diskRead + diskWrite > 1024 ** 2 ? "Reading or writing right now." : "Quiet."}
+            points={drives.line}
+            color="var(--warn)"
+            foot="read and written, all drives"
           />
         </div>
       </Section>
@@ -236,10 +295,12 @@ export function HomePage({ go }: { go: Go }) {
             {apps.map((a) => (
               <AppTile key={a.name} app={a} />
             ))}
-            <button className="app-tile add" onClick={() => go("apps", "catalog")}>
-              <span className="tile-icon">＋</span>
-              <span className="tile-name">Install an app</span>
-            </button>
+            {admin && (
+              <button className="app-tile add" onClick={() => go("apps", "catalog")}>
+                <span className="tile-icon">＋</span>
+                <span className="tile-name">Install an app</span>
+              </button>
+            )}
           </div>
         ) : (
           <Loading rows={2} />
@@ -254,9 +315,12 @@ export function HomePage({ go }: { go: Go }) {
               .slice(0, 6)
               .map((a) => (
                 <div key={a.uuid} className={`notice ${critical.includes(a) ? "bad" : ""}`}>
-                  <span>{critical.includes(a) ? "🔴" : "🟡"}</span>
+                  <span aria-hidden="true">{critical.includes(a) ? "🔴" : "🟡"}</span>
                   <div>
-                    <div>{a.text}</div>
+                    <div>
+                      <span className="sr-only">{critical.includes(a) ? "Serious: " : "Warning: "}</span>
+                      {a.text}
+                    </div>
                     <div className="stat-foot">{when(a.at)}</div>
                   </div>
                 </div>
@@ -297,7 +361,11 @@ export function HomePage({ go }: { go: Go }) {
               key={j.id}
               jobId={j.id}
               label={j.label}
-              onDone={() => setTimeout(() => setJobs((all) => all.filter((x) => x.id !== j.id)), 8000)}
+              // A finished job clears itself; a failed one stays until read.
+              onDone={(done) =>
+                done.state === "SUCCESS" && setTimeout(() => setJobs((all) => all.filter((x) => x.id !== j.id)), 8000)
+              }
+              onDismiss={() => setJobs((all) => all.filter((x) => x.id !== j.id))}
             />
           ))}
         </div>
@@ -352,13 +420,15 @@ const POOL_EMOJI = ["💾", "🎬", "📸", "🏦", "📦", "🗄️", "🎵", "
 function PoolCard({
   pool,
   nick,
+  forecast,
   onOpen,
   onRename,
 }: {
   pool: Overview["pools"][number];
+  forecast?: PoolForecast;
   nick?: { label?: string; icon?: string };
   onOpen: () => void;
-  onRename: () => void;
+  onRename?: () => void;
 }) {
   const pct = pool.size ? (pool.allocated / pool.size) * 100 : 0;
   const state = pct >= 90 ? "bad" : pct >= 75 ? "warn" : "";
@@ -375,7 +445,7 @@ function PoolCard({
             <div className="pool-sub">
               {nick?.label ? `${pool.name} · ` : ""}
               {disks} drive{disks === 1 ? "" : "s"}
-              {pool.healthy ? "" : ` · ${pool.status.toLowerCase()}`}
+              {pool.healthy ? "" : ` · ⚠ ${pool.status.toLowerCase()}`}
             </div>
           </div>
         </div>
@@ -391,13 +461,26 @@ function PoolCard({
           </span>
         </div>
 
+        {/* Only when there is a date to plan around: "not enough history yet"
+            belongs on the Pools page, not on every card of the first screen. */}
+        {forecast?.state === "growing" && forecastLine(forecast) && (
+          <div className="pool-scan">{forecastLine(forecast)}</div>
+        )}
+
         {scanning && (
           <div className="pool-scan">Checking the drives — {(pool.scan?.percentage ?? 0).toFixed(0)}% through</div>
         )}
       </button>
-      <button className="pool-rename" onClick={onRename} title="Rename this pool for the household">
-        ✎
-      </button>
+      {onRename && (
+        <button
+          className="pool-rename"
+          onClick={onRename}
+          title="Rename this pool for the household"
+          aria-label={`Rename ${nick?.label ?? pool.name}`}
+        >
+          ✎
+        </button>
+      )}
     </div>
   );
 }
@@ -439,6 +522,7 @@ function HealthCard({
   color,
   foot,
   unit,
+  marks,
 }: {
   label: string;
   metric: string;
@@ -448,6 +532,8 @@ function HealthCard({
   color: string;
   foot: string;
   unit?: string;
+  /** What the two directions of a rate are called, where arrows would not say. */
+  marks?: [string, string];
 }) {
   const [range, setRange] = useState<"live" | "day">("live");
   // Only fetched once the toggle is used: three history calls on every home
@@ -456,20 +542,44 @@ function HealthCard({
 
   const historic = (data?.points ?? []).map((p) => p.v[0] ?? 0);
   const summary = data?.summary;
+  /*
+   * A rate's history has two series: received and sent, or read and written. The summary the
+   * server sends is taken over both at once, so its "average" was the mean of
+   * two different things and its range ran from the quieter direction's low to
+   * the busier one's high. Each direction is worked out by itself here.
+   */
+  const two = unit === "rate" && (data?.series.length ?? 0) > 1;
+  const stat = (i: number) => {
+    const vals = (data?.points ?? []).map((p) => p.v[i] ?? 0);
+    if (!vals.length) return null;
+    return { mean: vals.reduce((a, b) => a + b, 0) / vals.length, max: Math.max(...vals) };
+  };
+  const down = two ? stat(0) : null;
+  const up = two ? stat(1) : null;
 
   return (
     <div className="health-card">
       <div className="health-card-top">
         <span>{label}</span>
-        <b>{range === "live" ? value : summary ? `${fmt(summary.mean, unit)} avg` : "…"}</b>
+        <b>
+          {range === "live"
+            ? value
+            : down && up
+              ? marks
+                ? `${fmt(down.mean, unit)} ${marks[0]} · ${fmt(up.mean, unit)} ${marks[1]} avg`
+                : `↓ ${fmt(down.mean, unit)} · ↑ ${fmt(up.mean, unit)} avg`
+              : summary
+                ? `${fmt(summary.mean, unit)} avg`
+                : "…"}
+        </b>
       </div>
 
       {range === "live" ? (
-        <Sparkline points={points} max={metric === "network" ? undefined : 100} color={color} />
+        <Sparkline points={points} max={unit === "rate" ? undefined : 100} color={color} />
       ) : loading && !data ? (
         <div className="spark-placeholder">reading the last day…</div>
       ) : historic.length ? (
-        <Sparkline points={historic} max={metric === "network" ? undefined : 100} color={color} />
+        <Sparkline points={historic} max={unit === "rate" ? undefined : 100} color={color} />
       ) : (
         <div className="spark-placeholder">no history kept for this yet</div>
       )}
@@ -477,13 +587,17 @@ function HealthCard({
       <div className="health-verdict">
         {range === "live"
           ? verdict
-          : summary
-            ? `Between ${fmt(summary.min, unit)} and ${fmt(summary.max, unit)} over the day.`
-            : "Nothing recorded."}
+          : down && up
+            ? `Peaked at ${fmt(down.max, unit)} ${marks?.[0] ?? "received"} and ${fmt(up.max, unit)} ${marks?.[1] ?? "sent"}.`
+            : summary
+              ? `Between ${fmt(summary.min, unit)} and ${fmt(summary.max, unit)} over the day.`
+              : "Nothing recorded."}
       </div>
 
       <div className="card-foot-row">
-        <span className="stat-foot">{range === "live" ? foot : "last 24 hours"}</span>
+        <span className="stat-foot">
+          {range === "live" ? foot : two ? `last 24 hours · line shows ${marks?.[0] ?? "received"}` : "last 24 hours"}
+        </span>
         <button className="range-toggle" onClick={() => setRange(range === "live" ? "day" : "live")}>
           {range === "live" ? "24 hours" : "Live"}
         </button>
@@ -517,7 +631,11 @@ function AppTile({ app }: { app: App }) {
    * The title says where it goes, because for a database it goes nowhere
    * useful and a tooltip is a cheaper way to find that out than a dead tab.
    */
-  const portal = Object.values(app.portals ?? {})[0] ?? app.links?.[0]?.url;
+  // Only http and https: a portal is text the NAS handed over, and a
+  // `javascript:` address in an href runs in this console's origin.
+  const portal = [...Object.values(app.portals ?? {}), ...(app.links ?? []).map((l) => l.url)]
+    .map(httpUrl)
+    .find((u): u is string => !!u);
   const running = app.state === "RUNNING";
   const [broken, setBroken] = useState(false);
 
@@ -592,8 +710,6 @@ function ConfirmUpdate({
   onClose: () => void;
   onStarted: (jobId: number, label: string) => void;
 }) {
-  const [reboot, setReboot] = useState(true);
-
   const { busy, error, submit } = useSubmit(async () => {
     // Download first and apply second, because the download is the long part
     // and a failure there should not have touched the running system.
@@ -607,6 +723,7 @@ function ConfirmUpdate({
       title={`Update to ${version}`}
       subtitle="Downloaded first, installed second."
       onClose={onClose}
+      busy={busy}
       footer={
         <>
           <button className="btn" onClick={onClose} disabled={busy}>
@@ -620,10 +737,9 @@ function ConfirmUpdate({
     >
       <p className="modal-text">
         The download runs in the background and changes nothing while it does. When it finishes, install it from
-        Settings → Updates
-        {reboot ? " — the server reboots, so anything streaming from it will stop for a few minutes." : "."}
+        Settings → Updates. That is where you choose whether the server reboots straight away; until it has rebooted it
+        keeps running the version it runs now.
       </p>
-      <Toggle checked={reboot} onChange={setReboot} label="Reboot when it installs (recommended)" />
       {error && (
         <div className="error-banner" style={{ marginTop: 14, marginBottom: 0 }}>
           {error}
@@ -663,6 +779,7 @@ function RenameThing({
       title={isServer ? "Name this server" : `Rename ${what}`}
       subtitle="Only here. The NAS keeps its real name, and so does the pool."
       onClose={onClose}
+      busy={busy}
       footer={
         <>
           <button className="btn" onClick={onClose} disabled={busy}>
@@ -733,6 +850,7 @@ function CreateShare({ onClose }: { onClose: () => void }) {
       title="Share a folder on the network"
       subtitle="Windows, macOS and Linux all see it as a normal network folder."
       onClose={onClose}
+      busy={busy}
       footer={
         done ? (
           <button className="btn primary" onClick={onClose}>
@@ -811,7 +929,10 @@ function RunScan({
   onClose: () => void;
   onStarted: (jobId: number, label: string) => void;
 }) {
-  const [pool, setPool] = useState(pools[0]?.name ?? "");
+  // Opened before the overview has loaded there is no first pool to default
+  // to yet; the choice follows the list once it arrives.
+  const [picked, setPool] = useState("");
+  const pool = picked || pools[0]?.name || "";
 
   const { busy, error, submit } = useSubmit(async () => {
     const { jobId } = await post<{ jobId: number }>(`/api/pools/${encodeURIComponent(pool)}/scrub`);
@@ -823,6 +944,7 @@ function RunScan({
       title="Check the drives"
       subtitle="ZFS reads every byte it stored and repairs anything that came back wrong."
       onClose={onClose}
+      busy={busy}
       footer={
         <>
           <button className="btn" onClick={onClose} disabled={busy}>
@@ -865,6 +987,8 @@ function RunScan({
  */
 function SafetyCard({ go }: { go: Go }) {
   const { data } = useResource<Safety>("/api/safety", 60_000);
+  // One reading of the clock per mount: the verdicts are in days.
+  const [now] = useState(() => Date.now());
   if (!data) return null;
   const lines: Array<{ ok: boolean; text: string }> = [];
   lines.push(
@@ -877,7 +1001,7 @@ function SafetyCard({ go }: { go: Go }) {
   );
   for (const p of data.pools) {
     const sched = data.scrubs.find((s) => s.pool === p.name && s.enabled);
-    const stale = !p.lastScrub || Date.now() - p.lastScrub > 45 * 86_400_000;
+    const stale = !p.lastScrub || now - p.lastScrub > 45 * 86_400_000;
     lines.push({
       ok: !stale && !p.scrubErrors,
       text: `${p.name} was ${p.lastScrub ? `scrubbed ${when(p.lastScrub)}` : "never scrubbed"}${p.scrubErrors ? ` and found ${p.scrubErrors} errors` : ""}${sched ? `; next ${describeSchedule(sched.schedule)}` : "; no scrub is scheduled"}.`,
@@ -895,7 +1019,7 @@ function SafetyCard({ go }: { go: Go }) {
   lines.push(
     copies.length
       ? {
-          ok: copies.some((c) => c.lastAt && Date.now() - c.lastAt < 3 * 86_400_000),
+          ok: copies.some((c) => c.lastAt && now - c.lastAt < 3 * 86_400_000),
           text: `${copies.length} cop${copies.length === 1 ? "y" : "ies"} elsewhere; the newest ran ${when(Math.max(...copies.map((c) => c.lastAt ?? 0)) || null)}.`,
         }
       : { ok: false, text: "Nothing is copied off this NAS. One fire is all the data." },
@@ -916,8 +1040,11 @@ function SafetyCard({ go }: { go: Go }) {
       <div className="notice-list">
         {lines.map((l, i) => (
           <div key={i} className={`notice ${l.ok ? "" : "bad"}`}>
-            <span>{l.ok ? "✅" : "⚠️"}</span>
-            <div>{l.text}</div>
+            <span aria-hidden="true">{l.ok ? "✅" : "⚠️"}</span>
+            <div>
+              <span className="sr-only">{l.ok ? "In place: " : "Missing: "}</span>
+              {l.text}
+            </div>
           </div>
         ))}
       </div>

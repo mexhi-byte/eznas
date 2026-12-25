@@ -1,5 +1,6 @@
 import * as store from "../store.js";
 import * as settings from "../settings.js";
+import { expectOutage } from "../monitors.js";
 import type { TrueNas } from "../truenas.js";
 import { bodyOf, confirmed, json, optStr, str } from "../http.js";
 import { summarisePool, type AlertRow, type AppRow, type DiskRow, type PoolRow } from "../nas-shapes.js";
@@ -35,9 +36,72 @@ export async function handleSystemRoutes(ctx: NasRouteContext): Promise<boolean>
       cpu: { name: "cpu" },
       memory: { name: "memory" },
       network: { name: "interface" },
+      disk: { name: "disk" },
     };
     const spec = wanted[metric];
-    if (!spec) throw new Error(`There is no "${metric}" history.`);
+    if (!spec) {
+      throw new Error(`There is no "${metric}" history. The NAS keeps one for ${Object.keys(wanted).join(", ")}.`);
+    }
+
+    /*
+     * Drives are a graph each, where the others are one for the machine. All
+     * of them are asked for in the one call and added up: what the question
+     * is, on the home screen, is whether the disks were busy at four in the
+     * morning, not which of them it was.
+     */
+    if (metric === "disk") {
+      const graphs = await nas.call<Array<{ name: string; identifiers?: string[] | null }>>("reporting.netdata_graphs");
+      const drives = (Array.isArray(graphs) ? graphs : []).find((g) => g.name === "disk")?.identifiers ?? [];
+      const perDrive = drives.length
+        ? await nas.call<Array<{ data?: Array<Array<number | null>>; start: number; end: number }>>(
+            "reporting.netdata_get_data",
+            [drives.map((identifier) => ({ name: "disk", identifier })), { unit, page: 1 }],
+            30_000,
+          )
+        : [];
+      // By the second, not by position: a drive added this morning has a
+      // shorter history than the others, and its first row is not theirs.
+      const at = new Map<number, [number, number]>();
+      for (const g of perDrive) {
+        for (const [t, reads, writes] of g.data ?? []) {
+          if (t === null) continue;
+          const sum = at.get(t) ?? [0, 0];
+          sum[0] += Number(reads) || 0;
+          sum[1] += Number(writes) || 0;
+          at.set(t, sum);
+        }
+      }
+      const rows = [...at.entries()].sort((a, b) => a[0] - b[0]);
+      const BUCKETS = 160;
+      const step = Math.max(1, Math.ceil(rows.length / BUCKETS));
+      const points: Array<{ t: number; v: number[] }> = [];
+      for (let i = 0; i < rows.length; i += step) {
+        const slice = rows.slice(i, i + step);
+        points.push({
+          t: slice[0][0] * 1000,
+          v: [0, 1].map((k) => slice.reduce((sum, row) => sum + row[1][k], 0) / slice.length),
+        });
+      }
+      const flat = points.flatMap((p) => p.v);
+      json(res, 200, {
+        metric,
+        unit,
+        identifier: null,
+        // Kibibytes a second, as the NAS reports them, over every drive.
+        series: points.length ? ["read", "written"] : [],
+        points,
+        summary: flat.length
+          ? {
+              min: Math.min(...flat),
+              max: Math.max(...flat),
+              mean: flat.reduce((a, b) => a + b, 0) / flat.length,
+              from: Math.min(...perDrive.map((g) => g.start)) * 1000,
+              to: Math.max(...perDrive.map((g) => g.end)) * 1000,
+            }
+          : null,
+      });
+      return true;
+    }
 
     // The interface graph is per NIC and needs naming; pick the busiest rather
     // than guessing at a name that differs on every machine.
@@ -84,7 +148,13 @@ export async function handleSystemRoutes(ctx: NasRouteContext): Promise<boolean>
     const step = Math.max(1, Math.ceil(graph.data.length / BUCKETS));
     const points: Array<{ t: number; v: number[] }> = [];
     for (let i = 0; i < graph.data.length; i += step) {
-      const slice = graph.data.slice(i, i + step).filter((row) => row.every((n) => n !== null));
+      const slice = graph.data
+        .slice(i, i + step)
+        .filter((row) => row.every((n) => n !== null))
+        // A second the NAS was not running for comes back as zero, not as a
+        // gap. For memory that is "none available", which drew every stretch
+        // before the last boot as 100% used.
+        .filter((row) => metric !== "memory" || Number(row[1]) > 0);
       if (!slice.length) continue;
       const at = slice[0][0];
       const v = keep.map((k) => {
@@ -208,12 +278,23 @@ export async function handleSystemRoutes(ctx: NasRouteContext): Promise<boolean>
 
   if (path === "/api/update/apply" && method === "POST") {
     const b = await bodyOf(req);
-    // Naming the version is the confirmation. Applying an update reboots the
-    // NAS and every service on it; a bare button press is too little ceremony.
-    // Both halves came from the request, so an empty body confirmed itself:
-    // "" matched "". The version has to be said, and it has to be typed back.
-    confirmed(b, str(b, "version"));
-    json(res, 200, { jobId: await nas.startJob("update.update", [{ reboot: b.reboot === true }]) });
+    // Naming the version is the confirmation, and the version is the one the
+    // NAS is offering — asked for here, not taken from the request. Comparing
+    // two fields of the same request let anything confirm itself.
+    const offer = await nas.call<{ status?: string; version?: string }>("update.check_available", [], 45_000);
+    if (offer?.status !== "AVAILABLE" || !offer.version) {
+      throw new Error("The NAS is not offering an update right now. Check again before installing.");
+    }
+    confirmed(b, String(offer.version));
+    // Installing without restarting leaves the NAS on the old version with
+    // the new one waiting, which is a state to choose, not to fall into: the
+    // restart happens unless the request says not to.
+    const reboot = b.reboot !== false;
+    json(res, 200, {
+      jobId: await nas.startJob("update.update", [{ reboot }]),
+      version: String(offer.version),
+      reboot,
+    });
     return true;
   }
 
@@ -231,11 +312,22 @@ export async function handleSystemRoutes(ctx: NasRouteContext): Promise<boolean>
       return true;
 
     case "/api/shares": {
-      const [smb, nfs] = await Promise.all([
+      const [smb, nfs, sys] = await Promise.all([
         nas.call<Array<Record<string, unknown>>>("sharing.smb.query"),
         nas.call<Array<Record<string, unknown>>>("sharing.nfs.query"),
+        nas.call<{ hostname?: string }>("system.info").catch(() => ({ hostname: "" })),
       ]);
+      // Where the NAS is, for the "connect to it like this" hints. The page's
+      // own hostname is the console's, which is a different machine as often
+      // as not.
+      let address = "";
+      try {
+        address = new URL(store.get(url.searchParams.get("c"))?.url ?? "").hostname;
+      } catch {
+        /* no usable address; the hostname alone will have to do */
+      }
       json(res, 200, {
+        nas: { hostname: String(sys.hostname ?? ""), address },
         smb: smb.map((s) => ({
           id: s.id,
           name: s.name,
@@ -243,6 +335,7 @@ export async function handleSystemRoutes(ctx: NasRouteContext): Promise<boolean>
           enabled: s.enabled,
           comment: s.comment,
           purpose: s.purpose,
+          timeMachine: s.purpose === "TIMEMACHINE_SHARE" || s.timemachine === true,
           readOnly: s.ro === true,
         })),
         // id, because without it an export can be listed but not removed —
@@ -303,6 +396,11 @@ export async function handleSystemRoutes(ctx: NasRouteContext): Promise<boolean>
       // the machine calls itself, and the thing about to go dark.
       confirmed(b, hostname);
       const reason = `${action === "reboot" ? "Restart" : "Shutdown"} requested from EzNAS by ${me.username}`;
+      // Before the call, not after: the watcher may look while the NAS is
+      // already on its way down, and "it is not answering" is what was asked
+      // for. A shutdown is meant to stay that way.
+      const conn = store.get(url.searchParams.get("c"));
+      if (conn) expectOutage(conn.id, Date.now(), action === "shutdown");
       try {
         await nas.call(`system.${action}`, [reason, { delay: 0 }]);
       } catch (e) {
@@ -327,7 +425,7 @@ export async function handleSystemRoutes(ctx: NasRouteContext): Promise<boolean>
 
   const alertDismiss = /^\/api\/alerts\/([^/]+)\/dismiss$/.exec(path);
   if (alertDismiss && method === "POST") {
-    await nas.call("alert.dismiss", [alertDismiss[1]]);
+    await nas.call("alert.dismiss", [decodeURIComponent(alertDismiss[1])]);
     json(res, 200, { ok: true });
     return true;
   }

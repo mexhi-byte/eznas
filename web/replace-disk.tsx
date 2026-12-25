@@ -1,7 +1,7 @@
 import { useState } from "react";
-import { bytes, post, useResource } from "./api";
+import { bytes, post, useResource, when } from "./api";
 import { ErrorBanner, Loading } from "./components";
-import { JobProgress, Modal, Select } from "./ui";
+import { Input, JobProgress, Modal, Select, Toggle } from "./ui";
 
 interface Faulted {
   guid: string | null;
@@ -12,14 +12,23 @@ interface Faulted {
   model: string | null;
   serial: string | null;
   size: number | null;
+  /**
+   * What the console last saw behind this member, when the NAS can no longer
+   * read it. Remembered, so it is always shown as such.
+   */
+  lastSeen?: { device: string; model: string; serial: string; size: number; at: number } | null;
+  /** What the server expects typed back before it acts on this member. */
+  confirmWith: string;
 }
 
 interface Spare {
   name: string;
-  model: string;
-  serial: string;
+  model: string | null;
+  serial: string | null;
   size: number;
-  type: string;
+  type: string | null;
+  /** What is on the drive already, in words, or null for a blank one. */
+  previous: string | null;
 }
 
 interface Identify {
@@ -40,8 +49,10 @@ type Step = "identify" | "offline" | "swap" | "replace" | "running";
  * can physically see. Offlining the wrong one, in a pool that is already
  * degraded, is how a recoverable failure becomes a lost pool.
  *
- * So this leads with the serial number to look for, and never asks anybody to
- * retype an identifier it already knows.
+ * So this leads with the serial number to look for. The one thing it does ask
+ * to be typed is that serial — read off the drive in your hand — because the
+ * confirmation used to be filled in by this dialog itself, which made taking a
+ * member offline a single click on whatever happened to be first in the list.
  */
 export function ReplaceDiskWizard({
   pool,
@@ -61,8 +72,22 @@ export function ReplaceDiskWizard({
   const [failed, setFailed] = useState<string | null>(null);
   const [job, setJob] = useState<number | null>(null);
 
+  const [typed, setTyped] = useState("");
+  const [typedNew, setTypedNew] = useState("");
+  const [force, setForce] = useState(false);
+
   const faulted = data?.faulted ?? [];
-  const picked = target ?? faulted[0] ?? null;
+  // With one failed member there is nothing to choose; with several, nothing
+  // is chosen until somebody chooses.
+  const picked = target ?? (faulted.length === 1 ? faulted[0] : null);
+  const alreadyOffline = picked?.status === "OFFLINE";
+  // A member the NAS cannot read is described by what the console remembers
+  // of it — the serial above all, since that is what is printed on the drive.
+  const seen = picked?.lastSeen ?? null;
+  const serial = picked?.serial ?? (seen?.serial || null);
+  const size = picked?.size ?? (seen?.size || null);
+  const newDrive = spare.find((d) => d.name === chosen) ?? null;
+  const newConfirm = newDrive ? newDrive.serial || newDrive.name : "";
 
   async function act<T>(fn: () => Promise<T>): Promise<T | null> {
     setBusy(true);
@@ -80,7 +105,7 @@ export function ReplaceDiskWizard({
   async function offline() {
     if (!picked?.guid) return;
     const r = await act(() =>
-      post(`/api/pools/${encodeURIComponent(pool)}/replace/offline`, { label: picked.guid, confirm: picked.guid }),
+      post(`/api/pools/${encodeURIComponent(pool)}/replace/offline`, { label: picked.guid, confirm: typed.trim() }),
     );
     if (r) setStep("swap");
   }
@@ -89,7 +114,11 @@ export function ReplaceDiskWizard({
     const r = await act(() => post<{ spare: Spare[] }>(`/api/pools/${encodeURIComponent(pool)}/replace/scan`));
     if (r) {
       setSpare(r.spare);
-      setChosen(r.spare[0]?.name ?? "");
+      // Nothing preselected: the first unused drive on the list is not
+      // necessarily the one that was just put in.
+      setChosen(r.spare.length === 1 ? r.spare[0].name : "");
+      setTypedNew("");
+      setForce(false);
       setStep("replace");
     }
   }
@@ -100,7 +129,8 @@ export function ReplaceDiskWizard({
       post<{ jobId: number }>(`/api/pools/${encodeURIComponent(pool)}/replace/replace`, {
         label: picked.guid,
         disk: chosen,
-        confirm: chosen,
+        confirm: typedNew.trim(),
+        force,
       }),
     );
     if (r) {
@@ -130,9 +160,20 @@ export function ReplaceDiskWizard({
             <button className="btn" onClick={onClose}>
               Cancel
             </button>
-            <button className="btn danger-solid" disabled={!picked?.guid || busy} onClick={() => void offline()}>
-              {busy ? "Working…" : "Take this drive offline"}
-            </button>
+            {alreadyOffline ? (
+              // Offlined on an earlier visit. Carry on from where that left off.
+              <button className="btn primary" disabled={busy} onClick={() => setStep("swap")}>
+                It is already offline — continue
+              </button>
+            ) : (
+              <button
+                className="btn danger-solid"
+                disabled={!picked?.guid || busy || typed.trim() !== picked.confirmWith}
+                onClick={() => void offline()}
+              >
+                {busy ? "Working…" : "Take this drive offline"}
+              </button>
+            )}
           </>
         ) : step === "swap" ? (
           <>
@@ -148,8 +189,12 @@ export function ReplaceDiskWizard({
             <button className="btn" onClick={() => setStep("swap")}>
               Back
             </button>
-            <button className="btn primary" disabled={!chosen || busy} onClick={() => void replace()}>
-              {busy ? "Starting…" : "Start rebuilding"}
+            <button
+              className="btn danger-solid"
+              disabled={!newDrive || busy || typedNew.trim() !== newConfirm || (!!newDrive.previous && !force)}
+              onClick={() => void replace()}
+            >
+              {busy ? "Starting…" : "Erase it and start rebuilding"}
             </button>
           </>
         ) : (
@@ -189,11 +234,16 @@ export function ReplaceDiskWizard({
             {faulted.length > 1 && (
               <Select
                 value={picked?.guid ?? ""}
-                onChange={(e) => setTarget(faulted.find((f) => f.guid === e.target.value) ?? null)}
+                onChange={(e) => {
+                  setTarget(faulted.find((f) => f.guid === e.target.value) ?? null);
+                  setTyped("");
+                }}
               >
+                <option value="">Choose a member…</option>
                 {faulted.map((f) => (
                   <option key={f.guid} value={f.guid ?? ""}>
-                    {f.device ?? "missing device"} — {f.status.toLowerCase()}
+                    {f.device ?? (f.lastSeen ? `last seen as ${f.lastSeen.device}` : "missing device")} —{" "}
+                    {f.status.toLowerCase()}
                   </option>
                 ))}
               </Select>
@@ -203,20 +253,22 @@ export function ReplaceDiskWizard({
               <div className="failed-disk">
                 <div className="failed-disk-head">
                   <span className="pill bad">{picked.status.toLowerCase()}</span>
-                  <strong>{picked.device ?? "no longer visible"}</strong>
+                  <strong>
+                    {picked.device ?? (seen ? `no longer visible · last seen as ${seen.device}` : "no longer visible")}
+                  </strong>
                 </div>
                 <div className="kv" style={{ marginTop: 12 }}>
                   <div>
                     <span>Serial to look for</span>
-                    <b className="mono">{picked.serial ?? "unknown"}</b>
+                    <b className="mono">{serial ?? "unknown"}</b>
                   </div>
                   <div>
                     <span>Model</span>
-                    <b>{picked.model ?? "unknown"}</b>
+                    <b>{picked.model ?? (seen?.model || "unknown")}</b>
                   </div>
                   <div>
                     <span>Size</span>
-                    <b>{picked.size ? bytes(picked.size) : "unknown"}</b>
+                    <b>{size ? bytes(size) : "unknown"}</b>
                   </div>
                   <div>
                     <span>In</span>
@@ -225,7 +277,14 @@ export function ReplaceDiskWizard({
                     </b>
                   </div>
                 </div>
-                {!picked.serial && (
+                {!picked.serial && seen && (
+                  <p className="modal-text" style={{ color: "var(--warn)" }}>
+                    The NAS can no longer read this drive. The serial, model and size above are what this console last
+                    saw behind this member, as <strong className="mono">{seen.device}</strong>, {when(seen.at)} —
+                    remembered, not read from the drive now. Check the serial against the label before pulling it.
+                  </p>
+                )}
+                {!serial && (
                   <p className="modal-text" style={{ color: "var(--warn)" }}>
                     The NAS can no longer read this drive, so it cannot tell you the serial. Match it by which bay is
                     empty in the map, or by the serials of the drives that <em>are</em> still reporting.
@@ -234,10 +293,28 @@ export function ReplaceDiskWizard({
               </div>
             )}
 
-            <p className="modal-text">
-              Taking it offline tells ZFS to stop using it, so it can be unplugged safely. The pool keeps running on the
-              remaining members, with no redundancy left until the rebuild finishes.
-            </p>
+            {picked && alreadyOffline && (
+              <p className="modal-text">
+                This member is already offline, so it is safe to pull. Continue to swap it and rebuild.
+              </p>
+            )}
+            {picked && !alreadyOffline && (
+              <>
+                <p className="modal-text">
+                  Taking it offline tells ZFS to stop using it, so it can be unplugged safely. The pool keeps running on
+                  the remaining members, with no redundancy left until the rebuild finishes.
+                </p>
+                <p className="modal-text">
+                  Type <strong className="mono">{picked.confirmWith}</strong> to confirm it is this drive.
+                </p>
+                <Input
+                  value={typed}
+                  onChange={(e) => setTyped(e.target.value)}
+                  placeholder={picked.confirmWith}
+                  autoComplete="off"
+                />
+              </>
+            )}
           </>
         ))}
 
@@ -248,12 +325,10 @@ export function ReplaceDiskWizard({
           </p>
           <ol className="plain-steps">
             <li>
-              Find the drive with serial <strong className="mono">{picked?.serial ?? "unknown"}</strong> and pull it.
+              Find the drive with serial <strong className="mono">{serial ?? "unknown"}</strong>
+              {!picked?.serial && seen ? " (as last seen)" : ""} and pull it.
             </li>
-            <li>
-              Put the new drive in the same bay. It should be at least{" "}
-              {picked?.size ? bytes(picked.size) : "the same size"}.
-            </li>
+            <li>Put the new drive in the same bay. It should be at least {size ? bytes(size) : "the same size"}.</li>
             <li>Come back here and scan.</li>
           </ol>
           <p className="modal-text">
@@ -280,20 +355,48 @@ export function ReplaceDiskWizard({
                 Found {spare.length} unused drive{spare.length === 1 ? "" : "s"}. The one you pick is written over
                 completely.
               </p>
-              <Select value={chosen} onChange={(e) => setChosen(e.target.value)}>
+              <Select
+                value={chosen}
+                onChange={(e) => {
+                  setChosen(e.target.value);
+                  setTypedNew("");
+                  setForce(false);
+                }}
+              >
+                <option value="">Choose the new drive…</option>
                 {spare.map((d) => (
                   <option key={d.name} value={d.name}>
                     {d.name} — {d.model || "unknown"} · {bytes(d.size)} · serial {d.serial || "unknown"}
                   </option>
                 ))}
               </Select>
-              {picked?.size &&
-                spare.find((d) => d.name === chosen) &&
-                spare.find((d) => d.name === chosen)!.size < picked.size && (
-                  <p className="modal-text" style={{ color: "var(--bad)" }}>
-                    That drive is smaller than the one it replaces. ZFS will refuse.
+              {size && newDrive && newDrive.size < size && (
+                <p className="modal-text" style={{ color: "var(--bad)" }}>
+                  That drive is smaller than the one it replaces. ZFS will refuse.
+                </p>
+              )}
+              {newDrive?.previous && (
+                <div style={{ margin: "10px 0" }}>
+                  <p className="modal-text" style={{ color: "var(--bad)", marginTop: 0 }}>
+                    This drive is not empty. {newDrive.previous}
                   </p>
-                )}
+                  <Toggle checked={force} onChange={setForce} label="Erase what is on it and use it anyway" />
+                </div>
+              )}
+              {newDrive && (
+                <>
+                  <p className="modal-text">
+                    Type <strong className="mono">{newConfirm}</strong>
+                    {newDrive.serial ? ", the serial printed on the new drive," : ""} to confirm.
+                  </p>
+                  <Input
+                    value={typedNew}
+                    onChange={(e) => setTypedNew(e.target.value)}
+                    placeholder={newConfirm}
+                    autoComplete="off"
+                  />
+                </>
+              )}
               <p className="modal-text">
                 Rebuilding copies everything the failed drive held back onto the new one from the other members. It
                 takes hours on a full pool and the pool stays usable throughout, just slower.
