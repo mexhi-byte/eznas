@@ -866,14 +866,14 @@ const handlers: Record<string, (p: Params) => unknown> = {
   "pool.dataset.query": (p) => {
     const wanted = (arg<{ extra?: { properties?: unknown } }>(p, 1) ?? {}).extra?.properties;
     if (!Array.isArray(wanted)) return filterBy(datasets, p[0]);
-    const rows = datasets.map((d) => {
+    const trimmed = datasets.map((d) => {
       const row: Record<string, unknown> = { ...d };
       if (!wanted.includes("encryption")) delete row.encrypted;
       if (!wanted.includes("encryption") || !wanted.includes("keystatus")) delete row.locked;
       if (!wanted.includes("keyformat")) delete row.key_format;
       return row;
     });
-    return filterBy(rows, p[0]);
+    return filterBy(trimmed, p[0]);
   },
   "pool.dataset.create": (p) => ({
     ...dataset(String((arg<Record<string, unknown>>(p, 0) ?? {}).name ?? "tank/new"), 0, 12 * TiB),
