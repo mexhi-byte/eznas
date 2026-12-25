@@ -860,7 +860,21 @@ const handlers: Record<string, (p: Params) => unknown> = {
     if (!disk.startsWith("{")) throw new Error(`[ENOENT] options.disk: Disk '${disk}' not found.`);
     return job();
   },
-  "pool.dataset.query": (p) => filterBy(datasets, p[0]),
+  // As the real NAS: with a list of properties, `encrypted` is only there when
+  // "encryption" was asked for, and `locked` only when "keystatus" was too. A
+  // filter on a field that was left out matches nothing.
+  "pool.dataset.query": (p) => {
+    const wanted = (arg<{ extra?: { properties?: unknown } }>(p, 1) ?? {}).extra?.properties;
+    if (!Array.isArray(wanted)) return filterBy(datasets, p[0]);
+    const rows = datasets.map((d) => {
+      const row: Record<string, unknown> = { ...d };
+      if (!wanted.includes("encryption")) delete row.encrypted;
+      if (!wanted.includes("encryption") || !wanted.includes("keystatus")) delete row.locked;
+      if (!wanted.includes("keyformat")) delete row.key_format;
+      return row;
+    });
+    return filterBy(rows, p[0]);
+  },
   "pool.dataset.create": (p) => ({
     ...dataset(String((arg<Record<string, unknown>>(p, 0) ?? {}).name ?? "tank/new"), 0, 12 * TiB),
   }),
@@ -1284,8 +1298,33 @@ const handlers: Record<string, (p: Params) => unknown> = {
     { id: "25.04.2", active: true, created: daysAgo(40) },
     { id: "25.04.1", active: false, created: daysAgo(120) },
   ],
+  // The graphs the NAS keeps; the drives are the ones with a line each.
+  "reporting.netdata_graphs": () => [
+    { name: "cpu", identifiers: null },
+    { name: "memory", identifiers: null },
+    { name: "interface", identifiers: ["eno1"] },
+    { name: "disk", identifiers: disks.map((d) => `${d.model} | ${d.name} | {serial}${d.name}`) },
+  ],
   "reporting.netdata_get_data": (p) => {
-    const spec = (arg<Array<Record<string, unknown>>>(p, 0) ?? [])[0] ?? {};
+    const specs = arg<Array<Record<string, unknown>>>(p, 0) ?? [];
+    const spec = specs[0] ?? {};
+    if (spec.name === "disk") {
+      // One answer per drive, quiet by day and busy when the backups run.
+      const n = 720;
+      const start = Math.floor(now / 1000) - n * 120;
+      return specs.map((s, k) => ({
+        name: "disk",
+        identifier: s.identifier,
+        legend: ["time", "reads", "writes"],
+        data: rows(n, (i) => [
+          200_000 + Math.abs(Math.sin(i / 31 + k)) * 6_000_000,
+          100_000 + Math.abs(Math.sin(i / 19 + k)) * 3_000_000,
+        ]).map((v, i) => [start + i * 120, ...v]),
+        start,
+        end: start + n * 120,
+        aggregations: {},
+      }));
+    }
     const n = 720;
     const start = Math.floor(now / 1000) - n * 120;
     const legend =

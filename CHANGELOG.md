@@ -183,6 +183,8 @@ docs/AUDIT-2026-12.md, "Live test"):
   waiting, and Update with nothing newer, are refused. A refused cloud key is
   reported as the account. A write sent to a read-only address is no longer
   answered as the read.
+- Encrypted folders are listed on Backups & checks again, and a locked folder
+  is shown as locked: a real TrueNAS only says so when asked in full.
 
 ### Added
 

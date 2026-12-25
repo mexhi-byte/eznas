@@ -128,7 +128,11 @@ export async function handleSafetyRoutes(ctx: NasRouteContext): Promise<boolean>
       q<Task[]>("pool.snapshottask.query"),
       q<Array<Record<string, unknown>>>("pool.dataset.query", [
         [["encrypted", "=", true]],
-        { extra: { flat: true, properties: ["keyformat"], retrieve_children: true } },
+        // The NAS answers with what was asked for and nothing more: `encrypted`
+        // only when "encryption" is among the properties, `locked` only when
+        // "keystatus" is there as well. Asked for "keyformat" alone, a real
+        // 25.04 had no `encrypted` to filter on and this list came back empty.
+        { extra: { flat: true, properties: ["encryption", "keyformat", "keystatus"], retrieve_children: true } },
       ]),
       q<Record<string, unknown>>("ups.config"),
       q<Array<{ service: string; state: string; enable: boolean }>>("service.query"),
@@ -397,7 +401,7 @@ export async function handleSafetyRoutes(ctx: NasRouteContext): Promise<boolean>
       (await nas
         .call<Array<Record<string, unknown>>>("pool.dataset.query", [
           [["id", "=", id]],
-          { extra: { properties: ["keyformat"], retrieve_children: false } },
+          { extra: { properties: ["keyformat", "encryptionroot"], retrieve_children: false } },
         ])
         .catch(() => null)) ?? [];
     const format = ((row?.key_format ?? row?.keyformat) as { value?: string } | undefined)?.value;

@@ -286,6 +286,9 @@ export async function handleStorageRoutes(ctx: NasRouteContext): Promise<boolean
               "mountpoint",
               "encryption",
               "keyformat",
+              // Without this one the NAS leaves `locked` out altogether, and a
+              // locked folder was listed as open.
+              "keystatus",
             ],
             retrieve_children: true,
           },
